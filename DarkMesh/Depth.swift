@@ -83,6 +83,7 @@ struct Lens {
     }
 }
 
+#if os(iOS)
 /// Runs instead of ARSession when the user explicitly selects depth-only tracking.
 final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     let session = AVCaptureSession()
@@ -151,3 +152,4 @@ final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         var errorDescription: String? { self == .noDevice ? "需要支持 LiDAR 的 iPhone" : "深度相机启动失败" }
     }
 }
+#endif

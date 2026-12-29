@@ -1,0 +1,95 @@
+// macOS standalone tests. Synthetic inputs stay out of the application target.
+// xcrun swiftc -O DarkMesh/{Types,Depth}.swift Tests/DepthTests.swift -o /tmp/dm-depth && /tmp/dm-depth
+import AVFoundation
+import simd
+
+@main
+enum DepthTests {
+    // Odd sizes and padded rows exercise separate depth and confidence strides.
+    static func buffer<T>(_ format: OSType, _ w: Int, _ h: Int,
+                          value: (Int, Int) -> T) -> CVPixelBuffer {
+        var result: CVPixelBuffer?
+        let attributes = [kCVPixelBufferBytesPerRowAlignmentKey as String: 64] as CFDictionary
+        let status = CVPixelBufferCreate(nil, w, h, format, attributes, &result)
+        precondition(status == kCVReturnSuccess)
+        let pixels = result!
+        let lock = CVPixelBufferLockBaseAddress(pixels, [])
+        precondition(lock == kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+        for y in 0..<h {
+            let base = CVPixelBufferGetBaseAddress(pixels)!.advanced(by: y * CVPixelBufferGetBytesPerRow(pixels))
+            let row = base.assumingMemoryBound(to: T.self)
+            for x in 0..<w { row[x] = value(x, y) }
+        }
+        return pixels
+    }
+
+    static func depth(_ w: Int = 5, _ h: Int = 5, _ value: (Int, Int) -> Float) -> CVPixelBuffer {
+        buffer(kCVPixelFormatType_DepthFloat32, w, h, value: value)
+    }
+
+    static func checkTriangles(_ mesh: DepthGrid, _ expectedFaces: Int) {
+        precondition(mesh.triangles.count == expectedFaces * 3)
+        for i in stride(from: 0, to: mesh.triangles.count, by: 3) {
+            let a = mesh.points[Int(mesh.triangles[i])]
+            let b = mesh.points[Int(mesh.triangles[i+1])]
+            let c = mesh.points[Int(mesh.triangles[i+2])]
+            // Faces point toward the camera and never touch invalid pixels.
+            let normal = simd_cross(b-a, c-a)
+            precondition(simd_dot(normal, -a) > 0 && simd_length_squared(normal).isFinite)
+        }
+    }
+
+    static func main() {
+        let lens = Lens()
+        let plane = depth { _, _ in 2 }
+        let (flat, hit) = lens.grid(plane, confidence: nil, step: 1, limit: 2)
+        precondition(flat.width == 5 && flat.height == 5 && flat.points.count == 25)
+        precondition(hit == SIMD3<Float>(0, 0, -2))
+        checkTriangles(flat, 32)
+
+        for invalid in [Float.nan, .infinity, -.infinity, 0, -1, 0.08, 2.01] {
+            let frame = depth { x, y in x == 2 && y == 2 ? invalid : 2 }
+            let (hole, target) = lens.grid(frame, confidence: nil, step: 1, limit: 2)
+            precondition(target == nil && hole.points[12].z.isNaN && !hole.triangles.contains(12))
+            checkTriangles(hole, 28)
+        }
+
+        let quality = buffer(kCVPixelFormatType_OneComponent8, 5, 5) { x, y -> UInt8 in
+            if x == 2 && y == 2 { return 0 }
+            return x < 2 ? 1 : 2
+        }
+        let (filtered, missing) = lens.grid(plane, confidence: quality, step: 1, limit: 4)
+        precondition(missing == nil && filtered.points[12].z.isNaN)
+        checkTriangles(filtered, 28)
+
+        // Large foreground/background jump. No face may cross it.
+        let edge = depth { x, _ in x < 2 ? 1 : 3 }
+        let (split, far) = lens.grid(edge, confidence: nil, step: 1, limit: 4)
+        precondition(far?.z == -3)
+        checkTriangles(split, 24)
+        for i in stride(from: 0, to: split.triangles.count, by: 3) {
+            let zs = split.triangles[i..<(i+3)].map { split.points[Int($0)].z }
+            precondition(zs[0] == zs[1] && zs[1] == zs[2])
+        }
+
+        // Center smoothing must retain an isolated real depth return.
+        let isolated = depth { x, y in x == 2 && y == 2 ? 0.5 : 2 }
+        let (_, near) = lens.grid(isolated, confidence: nil, step: 1, limit: 4)
+        precondition(near?.z == -0.5)
+        let noisy = depth { x, y in x == 2 && y == 2 ? 2.03 : 2 }
+        let (_, median) = lens.grid(noisy, confidence: nil, step: 1, limit: 4)
+        precondition(median?.z == -2)
+
+        // Calibration dimensions are larger than the depth map. The principal
+        // point is deliberately off-center to distinguish range from Z-depth.
+        let k = simd_float3x3(columns: ([80,0,0], [0,120,0], [30,36,1]))
+        let calibrated = Lens(k, CGSize(width: 80, height: 60))
+        let (coarse, ray) = calibrated.grid(depth(8,6) { _, _ in 2 }, confidence: nil, step: 2, limit: 5)
+        precondition(coarse.width == 4 && coarse.height == 3)
+        checkTriangles(coarse, 12)
+        precondition(simd_distance(coarse.points[0], [-0.375, 0.35, -2]) < 1e-5)
+        precondition(simd_distance(ray!, [0.25, 0.10, -2]) < 1e-5 && simd_length(ray!) > 2)
+        print("PASS depth validity, confidence, holes, jumps, center, stride, intrinsics, winding")
+    }
+}

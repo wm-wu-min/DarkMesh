@@ -1,0 +1,66 @@
+import SwiftUI
+import simd
+
+struct Sample { var position: SIMD3<Float>; var time: Float }
+struct DepthGrid {
+    var width: Int
+    var height: Int
+    var points: [SIMD3<Float>]
+    var triangles: [UInt32]
+}
+struct Geometry {
+    var samples: [Sample] = []
+    var indices: [UInt32] = []
+}
+enum Mode: String, Codable, CaseIterable { case night = "夜视", scanner = "扫描", map = "地图" }
+enum Style: String, Codable, CaseIterable { case points = "点云", wire = "线框", solid = "表面", mixed = "混合" }
+enum Sweep: String, Codable, CaseIterable { case flash = "瞬时", radial = "扩散", horizontal = "横扫", vertical = "纵扫", fan = "扇形" }
+enum Quality: String, Codable, CaseIterable { case eco = "节能", auto = "自动", high = "精细" }
+enum Tint: String, Codable, CaseIterable {
+    case mint = "青绿", green = "荧光绿", ice = "冰蓝", amber = "琥珀", white = "白"
+    var rgb: SIMD3<Float> {
+        switch self {
+        case .mint: return [0.08, 1, 0.74]
+        case .green: return [0.31, 1, 0.12]
+        case .ice: return [0.15, 0.76, 1]
+        case .amber: return [1, 0.66, 0.12]
+        case .white: return [1,1,1]
+        }
+    }
+}
+enum HUD: String, Codable, CaseIterable {
+    case cross = "准星", distance = "测距", level = "水平仪", pitch = "俯仰", roll = "横滚", heading = "相对朝向", mode = "模式", fps = "帧率", tracking = "定位", quality = "可信度", count = "点数", range = "扫描范围", travel = "里程与起点", mini = "小地图", sensor = "传感器"
+}
+struct Options: Codable, Equatable {
+    var mode = Mode.night
+    var style = Style.wire
+    var pointTint = Tint.mint, wireTint = Tint.mint
+    var pointSize: Float = 4, density: Float = 1, lineWidth: Float = 1, complexity: Float = 1
+    var brightness: Float = 1, glow: Float = 0.5, displayRange: Float = 6, scanRange: Float = 5
+    var speed: Float = 1, retention: Float = 0, camera: Float = 0
+    var sweep = Sweep.radial, quality = Quality.auto
+    var memory = true, history = true, record = true, showPath = true, paused = false
+    var hud: Set<HUD> = [.cross,.distance,.mode,.tracking,.count,.mini,.travel]
+    var directDepth = false
+}
+struct Stats {
+    var distance: Float?, pitch: Float = 0, roll: Float = 0, heading: Float = 0
+    var fps = 0, count = 0
+    var tracking = "初始化", quality: Float = 0, reliable = false, sensor = "LiDAR"
+    var travel: Float = 0, fromStart: Float = 0
+    var path: [SIMD3<Float>] = [], position = SIMD3<Float>.zero
+    var warning = "", notice = "", scanning = false, firstPerson = false
+    var extent = "", busy = false
+}
+enum Action {
+    case scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry
+    case rotate(CGSize), pan(CGSize), zoom(CGFloat), top, firstPerson, fit
+    case list, save(String), load(URL), export
+}
+class Dashboard: ObservableObject {
+    @Published var options = Options()
+    @Published var stats = Stats()
+    @Published var projects: [URL] = []
+    @Published var share: [URL] = []
+    var command: (Action) -> Void = { _ in }
+}

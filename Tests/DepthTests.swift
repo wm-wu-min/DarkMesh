@@ -88,6 +88,12 @@ enum DepthTests {
         let (coarse, ray) = calibrated.grid(depth(8,6) { _, _ in 2 }, confidence: nil, step: 2, limit: 5)
         precondition(coarse.width == 4 && coarse.height == 3)
         checkTriangles(coarse, 12)
+        let projection = coarse.intrinsics!
+        for (i,p) in coarse.points.enumerated() {
+            let x = projection.z - projection.x*p.x/p.z
+            let y = projection.w + projection.y*p.y/p.z
+            precondition(abs(x-Float(i%coarse.width)) < 0.001 && abs(y-Float(i/coarse.width)) < 0.001)
+        }
         precondition(simd_distance(coarse.points[0], [-0.375, 0.35, -2]) < 1e-5)
         precondition(simd_distance(ray!, [0.25, 0.10, -2]) < 1e-5 && simd_length(ray!) > 2)
         print("PASS depth validity, confidence, holes, jumps, center, stride, intrinsics, winding")

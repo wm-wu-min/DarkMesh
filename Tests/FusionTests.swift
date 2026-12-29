@@ -18,10 +18,13 @@ enum FusionTests {
                 }
             }
         }
-        return DepthGrid(width: n, height: n, points: points, triangles: triangles)
+        return DepthGrid(width: n, height: n, points: points, triangles: triangles,
+                         intrinsics: [20,20,Float(n/2),Float(n/2)])
     }
 
     static func main() throws {
+        try rescan()
+        try preferences()
         let fusion = Fusion(), frame = grid(1)
         fusion.integrate(frame, pose: identity, time: 5, range: 0.5)
         precondition(fusion.count == 0)
@@ -59,6 +62,74 @@ enum FusionTests {
         precondition(fusion.count == 49)
         try archive(mesh)
         print("PASS fusion, pose, undo, expiry, erasure, visibility, project round trip, export")
+    }
+
+    static func rescan() throws {
+        let f = Fusion()
+        var old = grid(1)
+        // Keep only a 3x3 foreground patch. The surrounding wall is seen later.
+        for i in old.points.indices where i%5 == 0 || i%5 == 4 || i/5 == 0 || i/5 == 4 {
+            old.points[i] = .init(repeating:.nan)
+        }
+        f.integrate(old, pose: identity, time: 1, range: 3, policy: .rescan)
+        let patch = f.geometry()
+        precondition(f.count == 9 && patch.indices.count == 24)
+        let wall = grid(2)
+        func apply(_ g: DepthGrid, _ policy: Fusion.UpdatePolicy, _ range: Float = 3) {
+            f.integrate(g, pose: identity, time: 2, range: range, policy: policy)
+        }
+        func oldPoints() -> Int { f.geometry().samples.filter { $0.position.z == -1 }.count }
+        for _ in 0..<5 { apply(wall,.accumulate) }
+        precondition(oldPoints() == 9 && f.count == 34)
+        f.restore(patch)
+        f.beginScan()
+        apply(wall,.rescan)
+        f.endScan()
+        precondition(f.count == 25 && oldPoints() == 0 && f.geometry().indices.count == 96)
+        precondition(f.geometry().indices.allSatisfy { $0 < 25 })
+        f.undo()
+        precondition(patch.indices == f.geometry().indices && oldPoints() == 9)
+        apply(grid(0.6),.rescan) // nearer object occludes the old one
+        precondition(oldPoints() == 9)
+        f.restore(patch)
+        apply(wall,.rescan,1.5)
+        precondition(oldPoints() == 9)
+        apply(grid(1.04),.rescan)
+        precondition(oldPoints() == 9)
+        var gap = wall
+        gap.points[12] = .init(repeating:.nan)
+        f.restore(patch)
+        apply(gap,.rescan)
+        precondition(oldPoints() == 5) // center plus its four uncertain neighbors
+        f.restore(patch)
+        var pose = identity
+        pose.columns.3.x = 4
+        f.integrate(wall,pose:pose,time:2,range:3,policy:.rescan)
+        precondition(oldPoints() == 9)
+        // One manual capture must check the tail, even beyond the night-mode budget.
+        var distant = (0..<20_100).map { Sample(position:[Float($0)*0.03+5,0,-1],time:0) }
+        distant.append(contentsOf:patch.samples)
+        f.restore(Geometry(samples:distant))
+        apply(wall,.rescan)
+        precondition(oldPoints() == 20_100 && f.count == 20_125)
+        // Move the camera laterally: only the visible part can be removed.
+        f.restore(patch)
+        pose.columns.3.x = 0.05
+        f.integrate(wall,pose:pose,time:2,range:3,policy:.rescan)
+        precondition(oldPoints() == 3)
+        print("PASS single rescan, accumulation, faces, undo, missing returns, occlusion, camera motion and large maps")
+    }
+
+    static func preferences() throws {
+        var options = Options()
+        options.scanRange = 3.25
+        let legacy = try JSONEncoder().encode(options)
+        var decoded = try JSONDecoder().decode(Options.self,from:legacy)
+        precondition(decoded.updateMovedObjects && decoded.scanRange == 3.25)
+        decoded.updateMovedObjects = false
+        let restored = try JSONDecoder().decode(Options.self,from:JSONEncoder().encode(decoded))
+        precondition(!restored.updateMovedObjects && restored.scanRange == 3.25)
+        print("PASS previous preferences and persistent rescan toggle")
     }
 
     static func archive(_ mesh: Geometry) throws {

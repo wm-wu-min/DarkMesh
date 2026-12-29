@@ -294,6 +294,9 @@ struct Interface: View {
                         ForEach(Style.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     Toggle("显示历史空间", isOn: $model.options.history)
+                    if scanning {
+                        Toggle("复扫更新旧物体", isOn: $model.options.updateMovedObjects)
+                    }
                     if !inMap {
                         Button { send(.measure) } label: { Label("两点测量 · 标记准星",systemImage:"ruler") }
                     }
@@ -326,6 +329,9 @@ struct Interface: View {
                     if has(.count) { Text("\(s.count) PTS") }
                     if has(.fps) { Text("\(s.fps) FPS") }
                 }
+            }
+            if scanning && has(.mode) {
+                Text(o.updateMovedObjects ? "复扫更新" : "保留历史").foregroundStyle(phosphor)
             }
             if scanning && has(.overlap), let fraction = s.overlap {
                 Text(String(format:"视野重合 %.0f%%",fraction*100)).foregroundStyle(phosphor)
@@ -562,6 +568,15 @@ private struct ControlPanel: View {
                 model.command(.guide)
                 dismiss()
             }
+        }
+        Section {
+            Toggle("复扫更新旧物体", isOn: $model.options.updateMovedObjects)
+        } header: {
+            Text("主动扫描")
+        } footer: {
+            Text(model.options.updateMovedObjects
+                 ? "复扫更新 · 当新扫描测到旧物体后方的表面时，移除已腾空位置的旧点和网格。被遮挡或没有深度的区域会保留。"
+                 : "保留历史 · 新扫描叠加到原地图，物体移动前后的轮廓都会保留。记忆时限和容量上限仍然生效。")
         }
         Section("扫描") {
             select("扫描动画", $model.options.sweep)

@@ -338,7 +338,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     private func capture(_ grid: DepthGrid,_ now: Double) {
         scene.scanView = scene.pose.inverse
-        scans.integrate(grid,pose:scene.pose,time:seconds(now),range:o.scanRange)
+        scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.scanRange,
+                        policy: o.updateMovedObjects ? .rescan : .accumulate)
         scanTime = now
         lastOverlap = 0
         refresh()

@@ -7,6 +7,8 @@ struct DepthGrid {
     var height: Int
     var points: [SIMD3<Float>]
     var triangles: [UInt32]
+    // Focal lengths and principal point in the sampled grid, not RGB pixels.
+    var intrinsics: SIMD4<Float>? = nil
 }
 struct Geometry {
     var samples: [Sample] = []
@@ -42,6 +44,12 @@ struct Options: Codable, Equatable {
     var memory = true, history = true, record = true, showPath = true, paused = false
     var hud: Set<HUD> = [.overlap,.cross,.distance,.mode,.tracking,.count,.mini,.travel]
     var directDepth = false
+    // Optional backing keeps preferences written by earlier builds decodable.
+    private var replaceOnRescan: Bool?
+    var updateMovedObjects: Bool {
+        get { replaceOnRescan ?? true }
+        set { replaceOnRescan = newValue }
+    }
 }
 struct Stats {
     var overlap: Float?

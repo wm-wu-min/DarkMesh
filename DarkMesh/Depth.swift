@@ -85,7 +85,9 @@ struct Lens {
             let d = window.sorted()[window.count/2]
             hit = SIMD3((0.5-cx)/fx, (cy-0.5)/fy, -1)*d
         }
-        return (DepthGrid(width: nx,height: ny,points: p,triangles: indices), hit)
+        let offset = Float(step/2) + 0.5
+        let k = SIMD4(fx*Float(w), fy*Float(h), cx*Float(w)-offset, cy*Float(h)-offset) / Float(step)
+        return (DepthGrid(width: nx,height: ny,points: p,triangles: indices,intrinsics: k), hit)
     }
 }
 

@@ -110,8 +110,19 @@ final class Fusion {
         }
     }
 
-    func integrate(_ grid: DepthGrid, pose: simd_float4x4, time: Float, range: Float) {
+    enum UpdatePolicy {
+        case accumulate      // Manual scan: keep all earlier observations.
+        case rescan          // Manual scan: compare the entire map on each capture.
+        case passive         // Night vision: confirm changes across multiple frames.
+    }
+
+    func integrate(_ grid: DepthGrid, pose: simd_float4x4, time: Float, range: Float,
+                   policy: UpdatePolicy = .passive) {
         guard range > 0, time.isFinite else { return }
+        // Reclaim confirmed empty voxels before evicting unrelated map data.
+        if policy != .accumulate {
+            removeContradictions(grid, pose: pose, range: range, immediate: policy == .rescan)
+        }
         if count >= Self.pointLimit {
             // Evict the least recently seen quarter. Break timestamp ties by
             // insertion order to avoid discarding an entire large sweep.
@@ -123,7 +134,6 @@ final class Fusion {
                 return s.time >= limit
             }
         }
-        removeContradictions(grid, pose: pose, range: range)
         var remap = [UInt32](repeating: .max, count: grid.points.count)
         let initial = UInt32(count)
         for (i, p) in grid.points.enumerated() {
@@ -174,50 +184,39 @@ final class Fusion {
         }
     }
 
-    // Recover pixel scale from a regular pinhole depth grid. Test a rotating
-    // subset of old points. Retire them only when repeated newer observations
-    // look THROUGH them, never on missing depth or foreground occlusion.
-    private func removeContradictions(_ grid: DepthGrid, pose: simd_float4x4, range: Float) {
+    // A farther return is evidence of free space only in front of that
+    // return. Unknown pixels, silhouettes and nearer occluders are protected.
+    private func removeContradictions(_ grid: DepthGrid, pose: simd_float4x4, range: Float, immediate: Bool) {
         let w = grid.width, h = grid.height
         guard count > 0, w >= 3, h >= 3, w*h == grid.points.count,
-              let origin = grid.points.firstIndex(where: { $0.z < 0 }) else { return }
-        let p = grid.points[origin]
-        let u = origin % w, v = origin / w
-        let x0 = p.x / -p.z, y0 = p.y / -p.z
-        var sx: Float = 0, sy: Float = 0
-        for i in grid.points.indices.reversed() {
-            let q = grid.points[i]
-            guard q.z < 0 else { continue }
-            if abs(i % w - u) >= w/3 { sx = Float(i % w - u) / (q.x / -q.z - x0) }
-            if abs(i / w - v) >= h/3 { sy = Float(i / w - v) / (q.y / -q.z - y0) }
-            if sx != 0 && sy != 0 { break }
-        }
-        guard sx.isFinite, sy.isFinite, sx != 0, sy != 0 else { return }
+              let k = grid.intrinsics, k.x > 0, k.y > 0 else { return }
         let inverse = pose.inverse
+        let threshold: UInt8 = immediate ? 1 : 3
+        let budget = immediate ? count : min(count, 20_000)
         var dirty = false
-        for _ in 0..<min(count, 20_000) {
+        let offsets = [0, -1, 1, -w, w]
+        for _ in 0..<budget {
             let i = cursor
             cursor = (cursor + 1) % count
             let local = inverse * SIMD4(mesh.samples[i].position, 1)
             let z = -local.z
-            guard z > 0.15, z < range else { continue }
-            let x = ((local.x / z - x0) * sx + Float(u)).rounded()
-            let y = ((local.y / z - y0) * sy + Float(v)).rounded()
+            guard z > 0.08, z < range else { continue }
+            let x = (k.x * local.x / z + k.z).rounded()
+            let y = (k.w - k.y * local.y / z).rounded()
             guard x >= 1, y >= 1, x < Float(w-1), y < Float(h-1) else { continue }
             let j = Int(y)*w + Int(x)
-            let margin = z + max(0.10, 0.06*z)
-            var through = true
-            for offset in [0, -1, 1, -w, w] {
+            let margin = z + (immediate ? max(0.06, 0.04*z) : max(0.10, 0.06*z))
+            let through = offsets.allSatisfy { offset in
                 let depth = -grid.points[j + offset].z
-                if !(depth > margin && depth <= range) { through = false; break }
+                return depth > margin && depth <= range
             }
-            misses[i] = through ? misses[i] + 1 : 0
-            if misses[i] >= 3 { dirty = true }
+            misses[i] = through ? min(threshold, misses[i] + 1) : 0
+            if misses[i] >= threshold { dirty = true }
         }
         if dirty {
             let flags = misses
             let next = cursor
-            compact { _, i in flags[i] < 3 }
+            compact { _, i in flags[i] < threshold }
             cursor = next % max(count, 1)
         }
     }

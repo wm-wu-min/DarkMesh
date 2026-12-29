@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .build
-suites=(Depth Tracking Fusion Route Alignment)
+suites=(Depth Tracking Fusion Route Alignment Handoff AutoRegistration)
 case "${1:-all}" in
     all) suites+=(Shader) ;;
     --cpu-only) echo "Running CPU checks only. Metal pipelines require ./test.sh on a Mac with a GPU." ;;
@@ -15,6 +15,8 @@ for suite in "${suites[@]}"; do
         Fusion) sources=(DarkMesh/{Types,Fusion,Archive}.swift Tests/FusionTests.swift);;
         Route) sources=(DarkMesh/ReturnGuide.swift DarkMesh/RouteCorrection.swift Tests/RouteTests.swift);;
         Alignment) sources=(DarkMesh/{Types,Alignment,Fusion,Archive}.swift Tests/AlignmentTests.swift);;
+        Handoff) sources=(DarkMesh/Handoff.swift Tests/HandoffTests.swift);;
+        AutoRegistration) sources=(DarkMesh/{Types,AutoRegistration}.swift Tests/AutoRegistrationTests.swift);;
         Shader) sources=(DarkMesh/Shaders.swift Tests/ShaderTest.swift);;
     esac
     xcrun swiftc -O "${sources[@]}" -o ".build/test$suite"

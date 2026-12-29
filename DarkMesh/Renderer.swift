@@ -77,6 +77,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         let now = CACurrentMediaTime()
         guard let state = engine.snapshot(), slots.wait(timeout:.now()) == .success else { return }
+        engine.watch.prepare(view, now: now)
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let cmd = queue.makeCommandBuffer(), let encoder = cmd.makeRenderCommandEncoder(descriptor:pass) else {
             slots.signal(); return
@@ -168,6 +169,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             renderRoute(state,encoder,orbit)
         }
         encoder.endEncoding()
+        if orbit || current {
+            engine.watch.sample(drawable.texture, command:cmd, now:now, hot:thermal.rawValue >= 2)
+        }
         cmd.present(drawable)
         cmd.addCompletedHandler { [slots] _ in slots.signal() }
         cmd.commit()

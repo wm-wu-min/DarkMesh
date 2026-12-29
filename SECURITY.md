@@ -2,8 +2,12 @@
 
 请仅打开可信来源的扫描文件。地图、导出模型和分段轨迹可能包含可定位的房间结构、活动路线及视觉特征。请勿把私人数据作为公开问题的附件。
 
+打开手表端并保持手机端在前台时，配对手表可以接收渲染预览、定位状态和距离读数，或触发快门。开启实景叠加后，预览也包含相机画面。请勿把配对设备交给不信任的人使用。
+
 发现涉及未授权数据访问、文件解析或敏感信息泄露的问题时，请优先使用 GitHub Security 页面的私密报告入口（若可用）。若该入口不可用，请只提交不包含复现细节的联系请求，等待维护者提供私密渠道。请勿公开发布密钥、证书、完整日志、攻击代码或敏感样本。
 
 Only open trusted scan files. A project may contain room geometry, motion paths and visual features. Do not attach personal scans or full logs to public issues.
+
+The paired watch can request live rendered frames, tracking status and distance while the iPhone app is in the foreground. It can also trigger the shutter. Enabling camera blending includes the camera view in the preview.
 
 For security-sensitive reports, use GitHub's private vulnerability reporting option if available. Otherwise, open a minimal public request for a private contact channel without technical details or sensitive attachments. Include affected versions and a concise impact description in the private report.

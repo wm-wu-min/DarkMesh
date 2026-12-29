@@ -76,6 +76,7 @@ struct Options: Codable, Equatable {
 struct Stats {
     var singleFrame = false
     var space = false, needsAlignment = false, walking = false
+    var autoAligning = false
     var spacePoints = 0, canPromoteMap = false
     var overlap: Float?
     var guideText = ""

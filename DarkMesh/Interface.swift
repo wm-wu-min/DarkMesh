@@ -338,7 +338,7 @@ struct Interface: View {
                 Text(String(format:"前置 TrueDepth · ≤ %.0f cm",o.nearLimit*100)).foregroundStyle(phosphor)
             } else if has(.sensor) { Text(s.sensor) }
             if (s.space || s.walking) && !s.singleFrame {
-                Text(s.walking ? "自由漫游 · 虚拟视角" : s.needsAlignment ? "空间待对齐" : s.firstPerson ? "相机漫游" : "共享空间")
+                Text(s.walking ? "自由漫游 · 虚拟视角" : s.autoAligning ? "自动匹配 · 请对准已扫区域" : s.needsAlignment ? "空间待对齐" : s.firstPerson ? "相机漫游" : "共享空间")
                     .foregroundStyle(s.needsAlignment ? amber : phosphor)
             }
             if !s.reliable && !inMap && !s.path.isEmpty && !has(.travel) { Text("定位不稳 · 路径暂停").foregroundStyle(amber) }
@@ -399,7 +399,7 @@ struct Interface: View {
             }
         } else if s.needsAlignment && !s.walking {
             Button { send(.align) } label: {
-                Label("三点对齐并补扫",systemImage:"scope")
+                Label(s.autoAligning ? "改用手动对齐" : "三点对齐并补扫",systemImage:"scope")
                     .font(.subheadline.bold()).foregroundStyle(.black)
                     .padding(.horizontal,18).frame(height:44).background(phosphor,in:Capsule())
             }
@@ -547,7 +547,7 @@ private struct ControlPanel: View {
                 dismiss()
             }
             Button("取消", role: .cancel) {}
-        } message: { Text("保留空间会优先使用主动扫描地图，若为空则使用夜视记忆。切换后需对齐同一区域才能补扫。选择重置会清除未保存数据。") }
+        } message: { Text("保留空间会优先使用主动扫描地图，若为空则使用夜视记忆。切换后自动匹配同一区域。保持手机稳定，匹配成功即可补扫。选择重置会清除未保存数据。") }
         .alert("加载后将替换当前地图与路径", isPresented: Binding(
             get: { opening != nil }, set: { if !$0 { opening = nil } }
         ), presenting: opening) { url in
@@ -574,6 +574,9 @@ private struct ControlPanel: View {
             }
         }
         Section("扫描与测量") {
+            Button { selectLayer(.run(.keepSpace(options.front ? .automatic : .trueDepth))) } label: {
+                Label(options.front ? "切至后置 · 自动对齐" : "切至前置 · 自动对齐", systemImage:"camera.rotate")
+            }
             if !stats.singleFrame && (stats.space || scanning || inMap) {
                 Button { selectLayer(.run(.align)) } label: { Label("三点对齐并补扫", systemImage: "scope") }
             }

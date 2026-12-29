@@ -19,7 +19,7 @@ cp Local.xcconfig.example Local.xcconfig
 open DarkMesh.xcodeproj
 ```
 
-Set your own development team and unique bundle identifier in the ignored local configuration file or in Signing & Capabilities. Select the DarkMesh scheme and your paired iPhone, enable Developer Mode and run. Allow camera and motion access. The simulator cannot supply LiDAR measurements.
+Install the iOS and watchOS SDKs and set `DEVELOPMENT_TEAM` and `DARKMESH_APP_ID` in Local.xcconfig. Both targets use these values. Rename any older PRODUCT_BUNDLE_IDENTIFIER override to DARKMESH_APP_ID. Select the DarkMesh scheme and your paired iPhone, enable Developer Mode and run. Allow camera and motion access. The simulator cannot supply LiDAR measurements.
 
 ## First scan
 
@@ -38,7 +38,11 @@ Save your work before changing the camera. Select **设置 → 深度相机 → 
 
 Use the walking icon in Map to look around by dragging and move forward or back by pinching. With reliable tracking, the eye icon follows the phone. The camera button blends in live video. Tap the shutter to add one scan or hold it to keep scanning.
 
-To combine front TrueDepth and rear LiDAR captures, change the depth camera and choose **保留空间并切换**. The two cameras run in sequence. Frame the same distinctive area and tap **三点对齐并补扫**. Pick three well-separated, non-collinear landmarks in the same order on the old map and frozen capture. Inspect the mint and orange overlay before tapping **对齐并加入此帧**. If tracking breaks while picking, only the frozen frame is added. Repeat alignment with stable tracking to resume live capture.
+Tap the stacked layers button and choose **切至前置 · 自动对齐** or **切至后置 · 自动对齐**. Aim the new lens at the area just scanned, holding the phone steady. The app keeps the motion reference across the camera switch, then checks two independent geometry fits before adding the first frame. Large moves, flat walls, repeated structures, lost tracking and insufficient overlap can prevent alignment. Move closer to the previous viewpoint or use the three-point manual fallback.
+
+### Apple Watch viewfinder
+
+Open DarkMesh on both devices and keep the iPhone app in the foreground. The watchOS 10+ companion requests downscaled frames of the real Metal output over WatchConnectivity. Tap the preview to toggle crop or fit. In front TrueDepth Night Vision, tap **精扫** to capture and **加入空间** to add the model to the scene. **采集** takes a single scan when tracking is stable. The viewfinder is bandwidth-limited and clears stale imagery. It does not record video.
 
 **复扫更新旧物体** in the Scanner layers menu is on by default. A rescan removes old geometry when new depth and its neighbors show a farther surface behind it. Missing depth, nearer occlusion and out-of-view regions are protected. Disable this switch to accumulate both positions. Expiry and memory limits still apply. Undo restores the previous scan.
 

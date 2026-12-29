@@ -205,6 +205,7 @@ final class Tracker {
     #endif
     private(set) var worldFromAR: simd_float4x4?
     private var pose = matrix_identity_float4x4
+    private(set) var lastAttitude: simd_quatf?
     private var worldFromIMU: Q?
     private var key: Keyframe?
     private var history: [Keyframe] = []
@@ -225,6 +226,7 @@ final class Tracker {
         #endif
         // A restarted xArbitraryZVertical reference has a new yaw. Only a
         // known AR transform can re-establish that relation in an old world.
+        lastAttitude = nil
         worldFromIMU = nil
         if lastGood == nil { key = nil }
     }
@@ -232,6 +234,7 @@ final class Tracker {
     func reset(worldFromAR: simd_float4x4? = nil) {
         self.worldFromAR = worldFromAR
         pose = matrix_identity_float4x4
+        lastAttitude = nil
         worldFromIMU = nil
         key = nil
         history.removeAll()
@@ -254,6 +257,7 @@ final class Tracker {
 
     // Kept distinct from the hardware reader for deterministic regression tests.
     func estimate(grid: DepthGrid, arPose: simd_float4x4?, timestamp: Double, attitude: simd_quatf?) -> TrackingResult {
+        lastAttitude = attitude
         let dt = Float(max(0, timestamp - (lastGood ?? timestamp)))
         let step = min(0.35, 0.045 + dt * 2.8)
         let previous = translation(pose)

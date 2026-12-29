@@ -41,7 +41,9 @@ DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR
 
 **游览和补扫** · 地图里点行走图标可自由漫游已保存的空间，拖动转向，捏合前进或后退。定位稳定时点眼睛，移动手机查看同一个空间。相机按钮叠加实景，快门轻触补扫，长按连续采集。
 
-**前后摄混合建模** · 选择另一个深度相机，点「保留空间并切换」。对准同一处有立体细节的区域，点「三点对齐并补扫」。在历史地图与冻结帧上按相同顺序选择三个分散、不共线的特征点。预览青色历史和橙色新点，确认重合后点「对齐并加入此帧」。两颗相机分时采集。跟踪中断时只合并确认的这一帧。[查看完整步骤](docs/guide.zh-CN.md#空间游览与跨镜头补扫)。
+**前后摄自动对齐** · 扫描一处有结构变化的区域，点右上角三层图标 →「切至前置 · 自动对齐」或「切至后置 · 自动对齐」。转动手机，让新镜头对准刚扫过的同一区域并保持稳定。两次独立匹配一致时自动加入一帧，进入相机漫游，可直接点快门或长按补扫。两个镜头分时工作。匹配不可靠时保留原图，移动到更有特征的位置重试或使用三点对齐。[使用步骤](docs/guide.zh-CN.md#空间游览与跨镜头补扫)
+
+**Apple Watch 取景** · 可选的 watchOS 10+ 配套应用会显示手机实际渲染的点云、线框、实景混合或地图。两端打开 DarkMesh，保持手机应用在前台。在手表轻点画面切换裁切和完整视野，用快门遥控前置精扫或补扫。预览经配对连接按需压缩传输，不写入相册，断连时清除过期画面。[安装和取景](docs/guide.zh-CN.md#apple-watch-取景)
 
 **复扫更新旧物体** · 在「扫描 → 图层」或「设置 → 主动扫描」切换，默认开启。打开时，如果新视角在旧物体位置测到更远的表面且相邻深度一致，移除已腾空位置的旧点和相连三角面。关闭时，新扫描叠加到已有地图。两者均受记忆时限和容量限制。遮挡、缺失深度和视野外区域不作为删除证据。可撤销上一轮扫描。
 
@@ -56,7 +58,7 @@ cp Local.xcconfig.example Local.xcconfig
 open DarkMesh.xcodeproj
 ```
 
-1. 在 Xcode 中登录自己的 Apple 账号。编辑本地 `Local.xcconfig`，填入开发团队 ID 和唯一的 Bundle ID。也可在 Target → Signing & Capabilities 设置个人团队和标识符，保留自动签名。
+1. 在 Xcode 中登录自己的 Apple 账号。编辑本地 `Local.xcconfig`，填写 `DEVELOPMENT_TEAM` 和唯一的 `DARKMESH_APP_ID`，两个目标共用此配置。升级旧配置请将 `PRODUCT_BUNDLE_IDENTIFIER` 更名为 `DARKMESH_APP_ID`，原值保持不变。Xcode 需安装 iOS 和 watchOS 平台组件。
 2. 连接并解锁 iPhone，按系统提示信任电脑、开启开发者模式。选择 DarkMesh 和这台 iPhone，按 ⌘R。
 3. 首次运行时允许相机和运动访问。若系统要求信任开发者，在「设置 → 通用 → VPN 与设备管理」中完成验证。
 
@@ -71,6 +73,7 @@ open DarkMesh.xcodeproj
 ./build.sh device                 # 未签名的 iOS Release 构建
 xcrun devicectl list devices
 ./build.sh install DEVICE_UDID TEAM_ID
+./build.sh install DEVICE_UDID TEAM_ID WATCH_UDID  # 同时注册、安装配对手表
 ```
 
 测试数据仅存在于 [Tests](Tests)，不会被编进应用。构建输出在 `.build/Xcode/Build/Products/`。更多说明见[使用手册](docs/guide.zh-CN.md)。

@@ -7,6 +7,7 @@ import UIKit
 // immutable copy outside this queue and never waits for registration or I/O.
 final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     let model = Dashboard()
+    let watch = WatchRelay()
     let worker = DispatchQueue(label:"DarkMesh.capture",qos:.userInitiated)
     let io = DispatchQueue(label:"DarkMesh.projects",qos:.utility)
     private let lock = NSLock(), startTime = CACurrentMediaTime()
@@ -29,6 +30,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var localPose = matrix_identity_float4x4
     private var localReliable = false
     private var trackingEpoch = 0
+    private var motionReference: MotionReference?
+    private var stillReference: MotionReference?
+    private let registration = DispatchQueue(label:"DarkMesh.registration", qos:.userInitiated)
+    private var registrationCheck = RegistrationCheck()
+    private var registrationJob: UUID?
+    private var lastAttempt = -Double.infinity
+    private var attempts = 0
     private var proposal: FrozenView?
     private var detail: FrozenView?
     private var spaceActive: Bool { stats.space }
@@ -77,6 +85,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         model.command = { [weak self] action in
             self?.worker.async { self?.handle(action) }
         }
+        watch.snap = { [weak self] in
+            self?.worker.async { [weak self] in self?.watchShutter() }
+        }
         subscription = model.$options.removeDuplicates().dropFirst().sink { [weak self] value in
             UserDefaults.standard.set(try? JSONEncoder().encode(value),forKey:"options")
             self?.worker.async { self?.apply(value) }
@@ -107,6 +118,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             stats.firstPerson = scene.firstPerson
             stats.path = scene.path
             stats.scanning = hold
+            watch.update(stats:stats, options:o)
             let value = stats
             DispatchQueue.main.async { [model] in model.stats = value }
         }
@@ -160,14 +172,21 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         finishScan()
     }
 
-    func stop() {
+    func stop(keepingMotion: Bool = false) {
         let lostLocalReference = usingDirect && tracker.worldFromAR == nil
         running = false
         session.pause()
         direct?.session.stopRunning()
         direct = nil
-        tracker.stop()
-        if lostLocalReference {
+        registrationJob = nil
+        registrationCheck = RegistrationCheck()
+        stats.autoAligning = false
+        if !keepingMotion {
+            tracker.stop()
+            motionReference = nil
+            stillReference = nil
+        }
+        if lostLocalReference && !keepingMotion {
             tracker.reset()
             if scans.count > 0 || passive.count > 0 {
                 if scans.count == 0 { swap(&scans,&passive) }
@@ -318,6 +337,12 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         localPose = result.pose
         scene.pose = readOnly ? localPose : spaceFromLocal * localPose
         scene.reliable = localReliable && !readOnly
+        if scene.reliable, let attitude = tracker.lastAttitude {
+            motionReference = MotionReference(pose:scene.pose,attitude:attitude)
+        }
+        if stats.autoAligning && readOnly && localReliable && validCount >= 80 {
+            tryRegistration(grid, now:now, hot:hot)
+        }
         if scene.firstPerson && !scene.reliable { scene.firstPerson = false; finishScan() }
         scene.image = o.camera > 0 && (o.mode == .night || (o.mode == .map && scene.firstPerson)) ? image : nil
         if !o.directDepth && usingDirect {
@@ -327,7 +352,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             if now > noticeEnd { notice("直连被中断 · 保存后请重建坐标系") }
         } else { stats.warning = "" }
         stats.reliable = scene.reliable
-        stats.tracking = readOnly ? "待对齐 · 暂停写图" : result.label
+        stats.tracking = stats.autoAligning ? (localReliable ? "自动对齐中" : "自动对齐 · 请持稳") : readOnly ? "待对齐 · 暂停写图" : result.label
         stats.quality = readOnly ? 0 : result.quality
         stats.distance = center.map { simd_length($0) }
         hit = center.map { (scene.pose * SIMD4($0,1)).xyz }
@@ -497,6 +522,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         still.integrate(grid,pose:transform,time:seconds(CACurrentMediaTime()),range:o.nearLimit,policy:.accumulate)
         guard still.count >= 20 else { notice("有效深度不足 · 调整物体与屏幕的距离"); return }
         print("DarkMesh TrueDepth single frame: vertices=\(still.count) faces=\(still.geometry().indices.count/3)")
+        stillReference = tracker.lastAttitude.map { MotionReference(pose:transform,attitude:$0) }
         detail = FrozenView(grid:grid,pose:scene.reliable ? scene.pose : nil,epoch:trackingEpoch,range:o.nearLimit)
         stats.singleFrame = true
         scene.memory = still.geometry()
@@ -513,6 +539,27 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             UIImpactFeedbackGenerator(style:.medium).impactOccurred()
         }
         notice("单帧模型 · 可旋转查看，点文件夹保存")
+    }
+
+    private func watchShutter() {
+        guard active, running, proposal == nil, !stats.busy, !hold else { return }
+        if stats.singleFrame { handle(.addToSpace); return }
+        guard !readOnly else { notice("请对准原场景，等待对齐"); return }
+        if o.mode == .night && o.front && !spaceActive { handle(.closeUp); return }
+        if o.mode == .scanner || (o.mode == .map && scene.firstPerson && spaceActive) {
+            if o.paused { notice("请先恢复扫描"); return }
+            handle(.scanStart)
+            handle(.scanEnd)
+        } else if o.mode == .night && scene.reliable {
+            scene.options.mode = .scanner
+            scene.options.style = .points
+            scene.options.paused = false
+            manual = true
+            refresh()
+            updateInterface()
+            handle(.scanStart)
+            handle(.scanEnd)
+        } else { notice("需要稳定定位和实时视角") }
     }
 
     private func handle(_ action: Action) {
@@ -682,7 +729,9 @@ extension Engine {
             }
             scans.retainFineDetail()
             scans.restore(scene.memory)
+            motionReference = stillReference
             readOnly = true
+            stats.autoAligning = motionReference != nil
             scene.reliable = false
         } else {
             notice("定位不稳 · 保留现有地图，请重新对齐后再补扫")
@@ -716,7 +765,7 @@ extension Engine {
             return
         }
         generation += 1
-        stop()
+        stop(keepingMotion:true)
         session.delegate = nil
         session = ARSession()
         initialMap = nil
@@ -742,7 +791,47 @@ extension Engine {
         refresh()
         updateInterface()
         start()
-        notice("已保留空间 · 对准同一区域后点三点对齐")
+        stats.autoAligning = motionReference != nil && scans.count >= 80
+        lastAttempt = -.infinity
+        attempts = 0
+        notice(stats.autoAligning ? "已保留空间 · 请对准刚才扫描的区域并持稳" : "缺少连续姿态 · 可手动对齐")
+
+    }
+
+    private func tryRegistration(_ grid: DepthGrid, now: Double, hot: Bool) {
+        guard proposal == nil, registrationJob == nil, !stats.walking,
+              o.mode != .map, now-lastAttempt > (hot ? 1.2 : attempts > 8 ? 0.85 : 0.34),
+              let seed = motionReference, let attitude = tracker.lastAttitude else { return }
+        lastAttempt = now
+        attempts += 1
+        let id = UUID(), epoch = trackingEpoch, version = generation
+        let pose = localPose, guess = seed.seed(attitude), range = o.captureLimit
+        let map = scans.geometry().samples
+        registrationJob = id
+        registration.async { [self] in
+            let match = AutoRegistration.match(grid:grid, range:range,
+                                                reference:map.map(\.position), seed:guess)
+            worker.async { [self] in
+                guard registrationJob == id else { return }
+                registrationJob = nil
+                guard version == generation, epoch == trackingEpoch, running, readOnly,
+                      stats.autoAligning, proposal == nil, o.mode != .map, !stats.walking,
+                      localReliable, range == o.captureLimit, CACurrentMediaTime()-scene.timestamp < 0.35,
+                      let match else {
+                    registrationCheck = RegistrationCheck()
+                    return
+                }
+                guard registrationCheck.verify(world:match.pose,local:pose,epoch:epoch,
+                                               time:now,closeUp:o.front) else {
+                    attempts = 0
+                    return
+                }
+                let frozen = FrozenView(grid:grid,pose:pose,epoch:epoch,range:range)
+                proposal = frozen
+                acceptAlignment(frozen.id,match.pose,match.rms,match.overlap)
+                notice(String(format:"自动对齐成功 · 重合 %.0f%% · 可继续补扫",match.overlap*100))
+            }
+        }
     }
 
     private func beginAlignment() {
@@ -753,6 +842,8 @@ extension Engine {
         let visible = grid.points.filter { $0.z < 0 && -$0.z <= o.captureLimit }
         guard visible.count >= 24 else { notice("请靠近已扫描区域"); return }
         finishScan()
+        registrationJob = nil
+        registrationCheck = RegistrationCheck()
         let frozen = FrozenView(grid:grid,pose:localReliable ? localPose : nil,epoch:trackingEpoch,range:o.captureLimit)
         proposal = frozen
         let input = AlignmentInput(id:frozen.id,reference:fusion.geometry().samples.map(\.position),
@@ -763,6 +854,7 @@ extension Engine {
     private func acceptAlignment(_ id: UUID,_ transform: simd_float4x4,_ rms: Float,_ overlap: Float) {
         guard let frozen = proposal, frozen.id == id else { notice("场景已切换 · 请重新对齐"); return }
         proposal = nil
+        stats.autoAligning = false
         guard rms.isFinite, overlap.isFinite, simd_length(transform[3]).isFinite else { return }
         if !manual { swap(&scans,&passive) }
         if o.front { scans.retainFineDetail() }

@@ -7,3 +7,19 @@ xcuserdata/
 *.xcarchive
 Local.xcconfig
 Delivery/
+
+# Local signing material and private captures
+*.mobileprovision
+*.p12
+*.p8
+*.cer
+*.key
+*.pem
+*.darkmesh
+*.ply
+*.obj
+Path.csv
+*.xcresult
+*.log
+.env
+.env.*

@@ -1,0 +1,25 @@
+name: iOS checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: xcodebuild -version
+      - name: Test depth, tracking, mapping, storage and routes
+        run: ./test.sh --cpu-only
+      - name: Build unsigned iOS release
+        run: ./build.sh device

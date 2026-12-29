@@ -1,57 +1,97 @@
-# DarkMesh
+<p align="center">
+  <img src="DarkMesh/Assets.xcassets/AppIcon.appiconset/DarkMesh.png" width="128" height="128" alt="DarkMesh 应用图标">
+</p>
+<h1 align="center">DarkMesh</h1>
+<p align="center"><strong>用 iPhone 的 LiDAR 看见空间结构</strong><br>
+实时三维夜视 · 主动点云扫描 · 空间记忆与循迹返程</p>
+<p align="center">
+  <a href="README.en.md">English</a> ·
+  <a href="docs/guide.zh-CN.md">使用手册</a> ·
+  <a href="PROGRESS.md">真机测试记录</a> ·
+  <a href="CONTRIBUTING.md">参与开发</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
 
-离线 iPhone LiDAR 观察、扫描、量距与路径记录工具。最低 iOS 17，需后置 LiDAR。使用 Swift、SwiftUI、ARKit、Core Motion、AVFoundation 与 Metal，无第三方运行依赖。默认背景纯黑，数据来自手机传感器。未测到深度的区域保持未知。
+DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR 实测深度投影到三维空间，用 Metal 在纯黑背景上绘制点云、三角线框和表面。你可以实时观察桌椅轮廓，也可以只在按下扫描键时记录空间，转身后再回看之前扫过的区域。
 
-**请勿将黑色空白视为可通行空间。** 玻璃、反光、细线、台阶边缘、过近和过远的物体可能丢失。历史点云、轨迹和返程箭头不能判断实时障碍。请在安全、有人照看的环境测试，避免边看屏幕边在黑暗中行走。
+**硬件要求** · 配有后置 LiDAR 的 iPhone，iOS 17 或更高版本。应用界面为简体中文。源码用 Swift 和 SwiftUI 编写，无第三方运行依赖。
 
-## 上手
+> [!WARNING]
+> 黑色空白代表未知区域。玻璃、反光面、细小物体和台阶边缘都可能漏检。返程箭头只指向历史轨迹，无法判断前方是否安全。请在安全环境中静止测试暗光功能。
 
-1. 授权相机和运动访问。将后摄对准有立体细节的墙角、桌椅，缓慢平移。夜视默认显示实时线框，准星读数为当前位置到图像中心实测点的距离。破折号表示缺失。近处偏暖色，暗色是历史参考。点图层图标可切换点云、线框、表面、混合。
-2. 点底部「扫描」开启独立的手动地图。轻触圆形准星采集一帧，长按持续融合。转向后再次扫描，建议保留部分重叠。新点短暂发亮。左键撤销上一轮，右键暂停，暂停后可清空。历史显示关闭时已采集点云隐藏，地图仍可查看。
-3. 「视野重合」估算当前深度图有效采样中，在扫描地图邻近体素找到 4 cm 内对应点的比例。它不代表房间完成百分比，缺失深度不计入分母。可在设置的抬头显示中开关。
-4. 在「夜视」或「扫描」点图层 →「两点测量」，将准星对到第二点后点下方提示条。蓝色标记显示空间直线距离和垂直高差。再次点击重选 A 点，叉号清除。临时标记不写入项目。定位差时暂停测量。
-5. 在「地图」拖动旋转，点手形切换平移，捏合缩放，双击取景。网格图标俯视，眼睛切换第一人称，取景框重置范围。白色为可定位的相机与朝向，琥珀色为路线和起点。图层旁的路径图标控制显隐。第一人称路线为方便观察向下偏移 0.82 m，不代表真实地面高度。地图与导出保留相机原始高度。
-6. 图层 →「沿轨迹返程」锁定当前连续路段，自动略过已接近的路点。箭头相对手机朝向，朝上表示目标在手机正前方。定位不稳、手机过度俯仰、偏离目标过远或轨迹断开会暂停或停止。点提示条结束。路线仅用于回顾。小地图以起点坐标系为基准，朝向不是磁北。
-7. 点右上角设置调节 HUD、颜色、密度、网格、亮度、相机混合、范围、扫描动画、历史时长与性能。相机混合仅用于夜视，关闭混合仍允许 ARKit 视觉定位。选择精细可在支持的屏幕上以更高刷新率查看地图。温度较高时降低采样和绘制频率。
-8. 图层菜单里可清除准星实测点周围半径 0.5 m 的历史、清空当前图层或重置全部坐标。夜视空间记忆仍开启时，重新观测会重新写入。清空不影响磁盘项目。
+## 三种模式
 
-## 保存、恢复与导出
+| 模式 | 使用方式 | 画面和数据 |
+| --- | --- | --- |
+| 夜视 | 对准物体，使用图层菜单切换点云、线框、表面或混合 | 实时深度、中心测距、近处高亮，可选择相机混合和历史记忆 |
+| 扫描 | 轻触采集一次，长按连续采集，转向后继续 | 独立的手动地图，支持暂停、撤销上一轮、局部擦除和视野重合率 |
+| 地图 | 拖动旋转，捏合缩放，双击查看全图 | 查看进入地图前的图层、历史路线与朝向，可切换平移、俯视和第一人称 |
 
-- 夜视自动记忆和主动扫描独立，路径共用。地图、保存和导出使用进入地图前选中的图层。要保存主动扫描结果，请从扫描模式或由它进入的地图中打开文件夹。退出进程、切换传感器或重建坐标系前请保存。没有默认后台录制或自动上传。
-- 「保存新副本」生成带日期和随机后缀的 .darkmesh，含融合点、面、路径及可用时的 ARWorldMap。应用内文件夹可加载和分享。iOS「文件」中可在「我的 iPhone → DarkMesh → DarkMesh」备份或放回项目。请仅加载可信来源的项目。移除 App 前先备份。
-- 保存重定位数据需 ARKit 跟踪正常且已积累足够视觉特征。回到保存附近、保持相似光照并缓慢环顾，恢复可靠定位后切至「扫描」补扫。不能重定位时保留原图。缺少重定位数据的项目仅供查看和导出，开始新项目请在图层菜单重建坐标系。
-- 导出生成二进制小端 PLY 点云、OBJ 三角网格、分段 CSV 路径。单位为米，右手系，Y 向上。可用 MeshLab、CloudCompare 或 Blender 打开。OBJ 无纹理，无封孔处理。项目和导出可能包含私人空间特征，注意分享对象。
+**第一次扫描**：把手机对准有桌椅的墙角，等待定位稳定。切到「扫描」，轻触一次。缓慢向侧面转动，保留部分视野重叠，再扫一次。进入「地图」旋转检查拼接。回到「扫描」或对应地图，点文件夹 →「保存新副本」。
 
-## 低照度和中断
+- **两点测量**：用图层菜单标记准星处的 A 点，移动到 B 点后点提示条，读取空间距离和高差。
+- **循迹返程**：图层 →「沿轨迹返程」。只回溯最近一段连续轨迹，定位不可靠时暂停。
+- **视野重合率**：统计当前有效深度采样中与已有点云重合的比例。该数值不表示房间整体完成度。
 
-默认采用 ARKit 世界追踪和 sceneDepth。ARKit 定位受限且仍有深度时，用运动姿态约束点到平面的几何配准。超过约 2.5 秒没有有效 ARKit 深度会尝试直连 LiDAR。光照恢复后可点直连提示恢复 ARKit。也可在设置手动选择直连，手动切换会重建坐标系，请先保存。
+## 从源码安装
 
-直连模式在空间结构足够丰富时可尝试冷启动，单墙、低重叠或快速运动可能无法确定三轴位移。仅姿态状态禁止向世界地图和轨迹写入，夜视仍可显示有效的当帧测量。直连进入后台后惯性参考可能失效，请保存地图再重建坐标系。纯黑条件下的稳定定位和长期漂移没有保证。可信度是启发式质量读数，不是误差概率。
-
-## 构建与安装
-
-在本机使用 Xcode 27.3 与 iOS SDK 27.3 完成构建。打开 DarkMesh.xcodeproj，选择 DarkMesh 和配对的 iPhone。在 Signing & Capabilities 勾选自动管理签名，选择自己的 Team，必要时改为个人唯一 Bundle Identifier。在手机开启开发者模式、解锁并信任 Mac，运行。若首次启动提示未受信任，在「设置 → 通用 → VPN 与设备管理」信任自己的开发者账号。开发签名到期需用相同团队重新构建安装。
-
-命令行在项目根目录运行
+需要 Mac 和包含 iOS SDK 的 Xcode。可从 [GitHub 下载 ZIP](https://github.com/wm-wu-min/DarkMesh/archive/refs/heads/main.zip)，或运行
 
 ```sh
-./test.sh
-./build.sh sim
-./build.sh device
-xcrun devicectl list devices
-./build.sh install '设备UDID' '团队ID'
+git clone https://github.com/wm-wu-min/DarkMesh.git
+cd DarkMesh
+cp Local.xcconfig.example Local.xcconfig
+open DarkMesh.xcodeproj
 ```
 
-sim 为模拟器编译，device 生成未签名 Release，install 自动签名、安装和启动。设备构建产物在 .build/Xcode/Build/Products/Release-iphoneos/。切换命令会更新该目录。可用本地 Local.xcconfig 配置 DEVELOPMENT_TEAM，文件已排除在 Git 外。模拟器没有真实 LiDAR。测试仅从 Tests 编译独立可执行程序，合成数据不会进入 App。
+1. 在 Xcode 中登录自己的 Apple 账号。编辑本地 `Local.xcconfig`，填入开发团队 ID 和唯一的 Bundle ID。也可在 Target → Signing & Capabilities 设置个人团队和标识符，保留自动签名。
+2. 连接并解锁 iPhone，按系统提示信任电脑、开启开发者模式。选择 DarkMesh 和这台 iPhone，按 ⌘R。
+3. 首次运行时允许相机和运动访问。若系统要求信任开发者，在「设置 → 通用 → VPN 与设备管理」中完成验证。
 
-## 工程结构和边界
+`Local.xcconfig` 已被 Git 忽略。模拟器可构建界面，无法提供真实 LiDAR 数据。请勿将开发证书、描述文件或私人空间扫描提交到仓库。
 
-- Engine.swift 串行接收传感器数据、处理控制和发布快照。Depth.swift 依相机内参反投影，拒绝低置信度、无效深度和跨深度跳变的三角面。直连分支使用 AVDepthData 标定参数，没有 ARKit 的逐像素置信图。
-- Renderer.swift、Viewpoint.swift 与 Shaders.swift 处理方向、深度测试、点精灵、重心坐标线框、相机 YUV 混合与轨迹。Metal 着色器在设备启动时编译。绘制帧率和传感器更新率各自独立。
-- Tracking.swift 使用惯性姿态、深度关键帧及小范围回访匹配。RouteCorrection.swift 使用有限数量的 AR 锚点对历史轨迹做有界修正。没有离线全局位姿图优化或历史地图全局形变校正。ReturnGuide.swift 按连续路段回溯。
-- Fusion.swift 使用 2.5 cm 体素加权融合，保留实测的局部三角连接，反复观测到穿透旧表面时淘汰冲突点。每层上限 24 万点和 72 万面，达到点上限时淘汰较旧部分。轨迹最多 10 万个采样位置，支持断点。内存撤销只保存一次扫描操作。
-- Archive.swift 与 Projects.swift 管理归档和分享。单机完成，原始彩色视频不会写入扫描文件。应用活动时防止自动锁屏，退到后台停止采集。
+### 命令行与测试
 
-Apple 平台资料可查阅 [ARKit 场景深度](https://developer.apple.com/documentation/arkit/displaying-a-point-cloud-using-scene-depth)、[AVFoundation LiDAR 采集](https://developer.apple.com/documentation/avfoundation/capturing-depth-using-the-lidar-camera) 和 [ARWorldMap 保存及恢复](https://developer.apple.com/documentation/arkit/saving-and-loading-world-data)。
+```sh
+./test.sh                         # 在有 Metal GPU 的 Mac 上运行全部离线测试
+./test.sh --cpu-only              # 无 GPU 的环境运行算法与文件测试
+./build.sh sim                    # 模拟器 Debug 构建
+./build.sh device                 # 未签名的 iOS Release 构建
+xcrun devicectl list devices
+./build.sh install DEVICE_UDID TEAM_ID
+```
 
-验收记录和未完项见 [PROGRESS.md](PROGRESS.md)。
+测试数据仅存在于 [Tests](Tests)，不会被编进应用。构建输出在 `.build/Xcode/Build/Products/`。更多说明见[使用手册](docs/guide.zh-CN.md)。
+
+## 文件与隐私
+
+| 格式 | 内容 | 用途 |
+| --- | --- | --- |
+| `.darkmesh` | 点、面、分段路径及可用时的 ARWorldMap | 保存在本机，重新加载或续扫 |
+| `.ply` | 二进制小端 XYZ 点云 | 点云处理 |
+| `.obj` | 无纹理三角面 | 查看和编辑实测表面 |
+| `.csv` | 带分段编号的三维轨迹 | 路线分析与误差评估 |
+
+几何数据以米为单位，右手坐标系，Y 轴向上。夜视自动记忆和主动扫描分别存储，路径共用。保存、导出跟随当前图层。退出或手动切换传感器前请保存。缺少可用重定位数据的历史项目只能查看和导出。
+
+深度处理、定位和建图均在设备上完成。关闭相机混合后，ARKit 仍可使用摄像头辅助定位。项目不保存原始彩色视频，但几何、路径和视觉特征可能暴露室内布局。请仅分享可公开的数据。
+
+## 实现与限制
+
+| 环节 | 源码 | 方法 |
+| --- | --- | --- |
+| 深度与位姿 | [Depth](DarkMesh/Depth.swift) · [Tracking](DarkMesh/Tracking.swift) | 相机内参反投影、无效深度过滤、ARKit 追踪、Core Motion 姿态约束与点到平面配准 |
+| 空间融合 | [Fusion](DarkMesh/Fusion.swift) | 2.5 cm 体素加权融合、深度跳变过滤、历史冲突清理，每层最多 24 万点和 72 万个三角面 |
+| 实时绘制 | [Renderer](DarkMesh/Renderer.swift) · [Shaders](DarkMesh/Shaders.swift) | Metal 深度测试、线框、点精灵与基于实测点的扫描动画 |
+| 轨迹与返程 | [RouteCorrection](DarkMesh/RouteCorrection.swift) · [ReturnGuide](DarkMesh/ReturnGuide.swift) | AR 锚点局部修正与分段回溯 |
+| 项目管理 | [Archive](DarkMesh/Archive.swift) · [Projects](DarkMesh/Projects.swift) | 本地归档、ARWorldMap 恢复、PLY / OBJ / CSV 导出 |
+
+ARKit 持续缺少有效深度时，应用会尝试直接使用 AVFoundation LiDAR。光照恢复后可点提示切回 ARKit。单面墙、快速转动或缺少重叠可能导致位移估计失效，此时暂停写入历史地图和路径。尚无全局位姿图优化，无法保证纯黑环境下长期稳定定位。
+
+**验证状态** · iPhone 16 Pro Max 真机日志已记录 ARKit 与直连深度、点云和线框切换、地图累积和路径采样。短时渲染提交频率多次接近 60 FPS。纯黑冷启动精度、长时间功耗和跨会话重定位仍待系统验证。参见[验收清单](PROGRESS.md)。
+
+## 参与项目
+
+欢迎通过 [Issues](https://github.com/wm-wu-min/DarkMesh/issues) 提交可复现的问题、设备测试结果或改进建议。请先阅读[贡献指南](CONTRIBUTING.md)和[隐私与安全说明](SECURITY.md)。
+
+本项目采用 [MIT 许可证](LICENSE)。

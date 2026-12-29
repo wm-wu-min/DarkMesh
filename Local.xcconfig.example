@@ -1,0 +1,3 @@
+// Copy to Local.xcconfig, then replace both values before signing.
+DEVELOPMENT_TEAM = YOURTEAMID
+PRODUCT_BUNDLE_IDENTIFIER = com.example.yourname.darkmesh

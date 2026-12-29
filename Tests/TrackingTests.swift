@@ -1,0 +1,86 @@
+// Standalone macOS checks. Synthetic rays never enter the app target.
+// swiftc -O DarkMesh/{Types,Tracking}.swift Tests/TrackingTests.swift -o /tmp/dm-track && /tmp/dm-track
+import Foundation
+import simd
+
+@main
+enum TrackingTests {
+    typealias V = SIMD3<Float>
+    static let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+
+    // Raycast a corner (or a single, translation-ambiguous plane).
+    static func fixture(_ eye: V = .zero, _ rotation: simd_quatf = identity, wall: Bool = false) -> DepthGrid {
+        var samples = [V]()
+        for y in 0..<96 {
+            for x in 0..<128 {
+                let ray = V((Float(x)-64)/92, (48-Float(y))/92, -1)
+                let dir = rotation.act(ray)
+                var distance = (-3 - eye.z) / dir.z
+                if !wall {
+                    if dir.x > 0 { distance = min(distance, (1 - eye.x) / dir.x) }
+                    if dir.y < 0 { distance = min(distance, (-0.7 - eye.y) / dir.y) }
+                }
+                samples.append(ray * distance)
+            }
+        }
+        return DepthGrid(width: 128, height: 96, points: samples, triangles: [])
+    }
+
+    static func main() {
+        let t = Tracker()
+        var time: Double = 0
+        func run(_ grid: DepthGrid, _ q: simd_quatf? = identity, ar: simd_float4x4? = nil) -> TrackingResult {
+            time += 1.0/30
+            return t.estimate(grid: grid, arPose: ar, timestamp: time, attitude: q)
+        }
+        let corner = fixture()
+        let empty = DepthGrid(width: 0, height: 0, points: [], triangles: [])
+        precondition(!run(empty).reliable && !run(corner, nil).reliable)
+        precondition(!run(corner).reliable)
+        precondition(run(corner).reliable)
+        let yaw = simd_quatf(angle: 0.07, axis: V(0,1,0))
+        let eye = V(0.025,-0.02,-0.04)
+        let next = fixture(eye, yaw)
+        let fit = run(next, yaw)
+        precondition(fit.reliable)
+        precondition(simd_distance(fit.pose.columns.3, SIMD4(eye,1)) < 0.005)
+        precondition(!run(empty).reliable)
+        var ar = simd_float4x4(yaw)
+        ar.columns.3 = SIMD4(1,2,3,1)
+        precondition(run(next, yaw, ar: ar).reliable)
+        precondition(t.worldFromAR != nil)
+        precondition(simd_distance(run(next, yaw, ar: ar).pose.columns.3, fit.pose.columns.3) < 0.001)
+        t.reset(worldFromAR: matrix_identity_float4x4)
+        precondition(!run(corner).reliable)
+        precondition(run(corner, ar: matrix_identity_float4x4).reliable)
+        precondition(!run(corner, ar: ar).reliable)
+        precondition(run(corner, ar: matrix_identity_float4x4).reliable)
+        precondition(run(next, yaw).reliable)
+        t.stop()
+        precondition(!run(next, yaw).reliable)
+        t.reset()
+        let wall = fixture(wall: true)
+        precondition(!run(wall).reliable)
+        precondition(!run(wall).reliable)
+        // A stationary wall with millimetre-scale depth noise still leaves
+        // two translations ambiguous.
+        var speckle = wall
+        for i in speckle.points.indices {
+            speckle.points[i] *= 1 + 0.003 * sin(Float(i) * 1.23)
+        }
+        t.reset()
+        precondition(!run(speckle).reliable && !run(speckle).reliable)
+        // Revisit a local keyframe after several reference changes.
+        t.reset()
+        precondition(!run(corner).reliable)
+        for i in 0...120 {
+            let phase = Float(i) * .pi / 60
+            let p = V(0.19 * sin(phase), 0.04 * sin(phase), 0.12 * (cos(phase) - 1))
+            let q = simd_quatf(angle: -0.11 * sin(phase), axis: V(0,1,0))
+            let frame = run(fixture(p, q), q)
+            precondition(frame.reliable)
+            precondition(simd_distance(frame.pose.columns.3, SIMD4(p,1)) < 0.015)
+        }
+        print("Tracking checks passed")
+    }
+}

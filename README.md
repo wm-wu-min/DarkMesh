@@ -14,7 +14,7 @@
 
 DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR 实测深度投影到三维空间，用 Metal 在纯黑背景上绘制点云、三角线框和表面。你可以实时观察桌椅轮廓，也可以只在按下扫描键时记录空间，转身后再回看之前扫过的区域。
 
-**硬件要求** · 配有后置 LiDAR 的 iPhone，iOS 17 或更高版本。应用界面为简体中文。源码用 Swift 和 SwiftUI 编写，无第三方运行依赖。
+**硬件要求** · iOS 17 或更高版本。后置模式需要配有 LiDAR 的 iPhone，前置精扫需要支持绝对深度输出的 TrueDepth 相机。应用界面为简体中文。源码用 Swift 和 SwiftUI 编写，无第三方运行依赖。
 
 > [!WARNING]
 > 黑色空白代表未知区域。玻璃、反光面、细小物体和台阶边缘都可能漏检。返程箭头只指向历史轨迹，无法判断前方是否安全。请在安全环境中静止测试暗光功能。
@@ -32,6 +32,14 @@ DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR
 - **两点测量**：用图层菜单标记准星处的 A 点，移动到 B 点后点提示条，读取空间距离和高差。
 - **循迹返程**：图层 →「沿轨迹返程」。只回溯最近一段连续轨迹，定位不可靠时暂停。
 - **视野重合率**：统计当前有效深度采样中与已有点云重合的比例。该数值不表示房间整体完成度。
+
+## 近距离精扫与复扫更新
+
+**前置 TrueDepth** · 先保存当前项目，前往「设置 → 深度相机 → 前置 TrueDepth · 精扫」，确认切换。将小物体朝向屏幕顶部镜头，建议从 20–50 cm 开始调整。在夜视中点「单帧精扫」，可从一张原生分辨率的深度图生成独立模型。旋转查看后用文件夹保存或导出，离开地图会结束临时预览。也可在定位可靠时用扫描模式做多角度融合。
+
+前置采用结构光深度，不读取 Face ID 身份数据。距离上限默认 65 cm，可调为 25–100 cm。前置体素边长 3 mm 是融合参数，无法据此推断测量精度。纯平面、反光和过快移动会影响配准。前置不记录路线，不支持 ARWorldMap 续扫。
+
+**复扫更新旧物体** · 在「扫描 → 图层」或「设置 → 主动扫描」切换，默认开启。打开时，如果新视角在旧物体位置测到更远的表面且相邻深度一致，移除已腾空位置的旧点和相连三角面。关闭时，新扫描叠加到已有地图。两者均受记忆时限和容量限制。遮挡、缺失深度和视野外区域不作为删除证据。可撤销上一轮扫描。
 
 ## 从源码安装
 
@@ -81,7 +89,7 @@ xcrun devicectl list devices
 | 环节 | 源码 | 方法 |
 | --- | --- | --- |
 | 深度与位姿 | [Depth](DarkMesh/Depth.swift) · [Tracking](DarkMesh/Tracking.swift) | 相机内参反投影、无效深度过滤、ARKit 追踪、Core Motion 姿态约束与点到平面配准 |
-| 空间融合 | [Fusion](DarkMesh/Fusion.swift) | 2.5 cm 体素加权融合、深度跳变过滤、历史冲突清理，每层最多 24 万点和 72 万个三角面 |
+| 空间融合 | [Fusion](DarkMesh/Fusion.swift) | 后置 2.5 cm、前置 3 mm 体素加权融合、深度跳变过滤、历史冲突清理，每层最多 24 万点和 72 万个三角面 |
 | 实时绘制 | [Renderer](DarkMesh/Renderer.swift) · [Shaders](DarkMesh/Shaders.swift) | Metal 深度测试、线框、点精灵与基于实测点的扫描动画 |
 | 轨迹与返程 | [RouteCorrection](DarkMesh/RouteCorrection.swift) · [ReturnGuide](DarkMesh/ReturnGuide.swift) | AR 锚点局部修正与分段回溯 |
 | 项目管理 | [Archive](DarkMesh/Archive.swift) · [Projects](DarkMesh/Projects.swift) | 本地归档、ARWorldMap 恢复、PLY / OBJ / CSV 导出 |

@@ -103,7 +103,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.sweep = camera * state.scanView
         u.point = SIMD4(o.pointTint.rgb,o.pointSize)
         u.wire = SIMD4(o.wireTint.rgb,o.lineWidth)
-        u.effect = [orbit ? 1000 : o.displayRange,o.brightness,o.glow,0]
+        u.effect = [orbit ? 1000 : o.visibleLimit,o.brightness,o.glow,0]
         u.timing = [engine.seconds(now),o.speed,Float(Sweep.allCases.firstIndex(of:o.sweep) ?? 0),0]
         func bind() {
             encoder.setVertexBytes(&u,length:MemoryLayout<Params>.stride,index:2)

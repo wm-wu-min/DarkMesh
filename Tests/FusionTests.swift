@@ -129,6 +129,18 @@ enum FusionTests {
         decoded.updateMovedObjects = false
         let restored = try JSONDecoder().decode(Options.self,from:JSONEncoder().encode(decoded))
         precondition(!restored.updateMovedObjects && restored.scanRange == 3.25)
+        var front = restored
+        front.source = .trueDepth
+        front.nearLimit = 0.45
+        let settings = try JSONDecoder().decode(Options.self,from:JSONEncoder().encode(front))
+        precondition(settings.front && settings.directDepth && settings.captureLimit == 0.45)
+        front.source = .automatic
+        precondition(!front.directDepth && front.captureLimit == 3.25)
+        let patch = DepthGrid(width:2,height:1,points:[[0,0,-0.30],[0.006,0,-0.30]],triangles:[])
+        let detail = Fusion(closeUp:true), room = Fusion()
+        for f in [detail,room] { f.integrate(patch,pose:identity,time:0,range:0.4) }
+        precondition(detail.count == 2 && room.count == 1)
+        print("PASS close-range fusion resolution and sensor settings")
         print("PASS previous preferences and persistent rescan toggle")
     }
 

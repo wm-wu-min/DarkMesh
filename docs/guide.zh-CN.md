@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md)
 
-离线 iPhone LiDAR 观察、扫描、量距与路径记录工具。最低 iOS 17，需后置 LiDAR。使用 Swift、SwiftUI、ARKit、Core Motion、AVFoundation 与 Metal，无第三方运行依赖。默认背景纯黑，数据来自手机传感器。未测到深度的区域保持未知。
+离线 iPhone LiDAR 观察、扫描、量距与路径记录工具。最低 iOS 17，后置需 LiDAR，前置需支持公制深度的 TrueDepth。使用 Swift、SwiftUI、ARKit、Core Motion、AVFoundation 与 Metal，无第三方运行依赖。默认背景纯黑，数据来自手机传感器。未测到深度的区域保持未知。
 
 **请勿将黑色空白视为可通行空间。** 玻璃、反光、细线、台阶边缘、过近和过远的物体可能丢失。历史点云、轨迹和返程箭头不能判断实时障碍。请在安全、有人照看的环境测试，避免边看屏幕边在黑暗中行走。
 
@@ -16,6 +16,24 @@
 6. 图层 →「沿轨迹返程」锁定当前连续路段，自动略过已接近的路点。箭头相对手机朝向，朝上表示目标在手机正前方。定位不稳、手机过度俯仰、偏离目标过远或轨迹断开会暂停或停止。点提示条结束。路线仅用于回顾。小地图以起点坐标系为基准，朝向不是磁北。
 7. 点右上角设置调节 HUD、颜色、密度、网格、亮度、相机混合、范围、扫描动画、历史时长与性能。相机混合仅用于夜视，关闭混合仍允许 ARKit 视觉定位。选择精细可在支持的屏幕上以更高刷新率查看地图。温度较高时降低采样和绘制频率。
 8. 图层菜单里可清除准星实测点周围半径 0.5 m 的历史、清空当前图层或重置全部坐标。夜视空间记忆仍开启时，重新观测会重新写入。清空不影响磁盘项目。
+
+## 前置精扫
+
+1. 先保存当前项目。打开「设置 → 深度相机」，选择「前置 TrueDepth · 精扫」并确认重置。默认后置模式不可用时也可直接从设置进入。
+2. 将屏幕顶部的镜头对准小物体。建议先试 20–50 cm，再按有效深度调整。滑块设置的是深度上限，默认 65 cm，允许 25–100 cm。太近、太远或无效的深度不会建模。
+3. 在夜视中点「单帧精扫」。即使几何特征不足以估计移动，也可单独保存当前深度帧。地图中可旋转、缩放并切换点云和网格。它与其他地图隔离，离开预览前需点文件夹保存或导出。
+4. 多视角扫描时固定物体，缓慢移动手机，保持视角交叠。仅姿态或定位弱时停止写图。单面墙和平面物体推荐单帧模式。可在图层菜单使用两点测量，需要可靠定位。
+5. 前置关闭 RGB 混合、轨迹记录和返程。使用绝对深度与相机内参，有标定表时校正镜头畸变。3 mm 体素是建图粒度，尚无实测精度保证。前置项目无 ARWorldMap，重载后可查看和导出。
+
+参考 Apple 的 [TrueDepth 采集说明](https://developer.apple.com/documentation/avfoundation/streaming-depth-data-from-the-truedepth-camera) 与 [AVDepthData 精度定义](https://developer.apple.com/documentation/avfoundation/avdepthdata/accuracy)。
+
+## 复扫移动物体
+
+打开扫描模式，点右上角图层中的「复扫更新旧物体」。设置的「主动扫描」中也有同一个开关，选择会保存在本机。开关仅影响之后的主动扫描，不会立即清除已有地图。
+
+- **开启** · 将杯子移走后，再扫一次原位置。如果中心和四邻域都测到了明显更远的表面，旧杯子对应的点与面会清除。其他角度未照到的部分仍需补扫。
+- **关闭** · 两次位置都能保留，重复出现的同一表面仍会做体素融合。记忆时限、主动擦除和容量上限仍有效。
+- 如果新物体挡住了旧物体，或旧位置没有有效深度，不会据此删除旧结构。误操作可点撤销恢复上一轮。夜视自动记忆仍采用多帧确认。
 
 ## 保存、恢复与导出
 
@@ -51,7 +69,7 @@ sim 为模拟器编译，device 生成未签名 Release，install 自动签名�
 - Engine.swift 串行接收传感器数据、处理控制和发布快照。Depth.swift 依相机内参反投影，拒绝低置信度、无效深度和跨深度跳变的三角面。直连分支使用 AVDepthData 标定参数，没有 ARKit 的逐像素置信图。
 - Renderer.swift、Viewpoint.swift 与 Shaders.swift 处理方向、深度测试、点精灵、重心坐标线框、相机 YUV 混合与轨迹。Metal 着色器在设备启动时编译。绘制帧率和传感器更新率各自独立。
 - Tracking.swift 使用惯性姿态、深度关键帧及小范围回访匹配。RouteCorrection.swift 使用有限数量的 AR 锚点对历史轨迹做有界修正。没有离线全局位姿图优化或历史地图全局形变校正。ReturnGuide.swift 按连续路段回溯。
-- Fusion.swift 使用 2.5 cm 体素加权融合，保留实测的局部三角连接，反复观测到穿透旧表面时淘汰冲突点。每层上限 24 万点和 72 万面，达到点上限时淘汰较旧部分。轨迹最多 10 万个采样位置，支持断点。内存撤销只保存一次扫描操作。
+- Fusion.swift 使用后置 2.5 cm、前置 3 mm 体素加权融合，保留实测的局部三角连接，反复观测到穿透旧表面时淘汰冲突点。每层上限 24 万点和 72 万面，达到点上限时淘汰较旧部分。轨迹最多 10 万个采样位置，支持断点。内存撤销只保存一次扫描操作。
 - Archive.swift 与 Projects.swift 管理归档和分享。单机完成，原始彩色视频不会写入扫描文件。应用活动时防止自动锁屏，退到后台停止采集。
 
 Apple 平台资料可查阅 [ARKit 场景深度](https://developer.apple.com/documentation/arkit/displaying-a-point-cloud-using-scene-depth)、[AVFoundation LiDAR 采集](https://developer.apple.com/documentation/avfoundation/capturing-depth-using-the-lidar-camera) 和 [ARWorldMap 保存及恢复](https://developer.apple.com/documentation/arkit/saving-and-loading-world-data)。

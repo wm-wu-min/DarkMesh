@@ -96,6 +96,20 @@ enum DepthTests {
         }
         precondition(simd_distance(coarse.points[0], [-0.375, 0.35, -2]) < 1e-5)
         precondition(simd_distance(ray!, [0.25, 0.10, -2]) < 1e-5 && simd_length(ray!) > 2)
+        var close = Lens()
+        close.closeUp = true
+        let limits = depth { x,_ in [Float(0.09),0.25,0.30,0.72,0.80][x] }
+        let (clipped,center) = close.grid(limits,confidence:nil,step:1,limit:0.65)
+        precondition(clipped.points[0].z.isNaN && clipped.points[3].z.isNaN)
+        precondition(center?.z == -0.30)
+        let detail = depth { x,_ in x < 2 ? 0.3 : 0.32 }
+        let (outline,_) = close.grid(detail,confidence:nil,step:1,limit:0.65)
+        checkTriangles(outline,24)
+        close.correction = RadialCalibration(center:[2.5,2.5],dimensions:[5,5],table:[0.5,0.5])
+        let (corrected,hitCenter) = close.grid(depth { _,_ in 0.3 },confidence:nil,step:1,limit:0.65)
+        precondition(corrected.points[0].z.isNaN && hitCenter?.z == -0.3)
+        precondition(close.correction!.source([3.5,2.5],size:[5,5]) == [4,2.5])
+        print("PASS TrueDepth close range clipping, edge preservation and lens lookup")
         print("PASS depth validity, confidence, holes, jumps, center, stride, intrinsics, winding")
     }
 }

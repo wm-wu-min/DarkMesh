@@ -27,7 +27,7 @@ struct Orbit {
         guard low.x.isFinite else { self = Orbit(); return "地图为空" }
         center = (low+high)*0.5
         let size = high-low
-        distance = max(1, simd_length(size)*1.35)
+        distance = max(0.15, simd_length(size)*1.35)
         return String(format: "%.1f × %.1f × %.1f m", size.x,size.y,size.z)
     }
 }

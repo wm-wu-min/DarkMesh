@@ -241,9 +241,11 @@ final class Tracker {
         pendingCount = 0
     }
 
-    func update(grid: DepthGrid, arPose: simd_float4x4?, timestamp: Double) -> TrackingResult {
+    func update(grid: DepthGrid, arPose: simd_float4x4?, timestamp: Double, front: Bool = false) -> TrackingResult {
         #if os(iOS)
-        let attitude = imu.at(timestamp)
+        // The front optical axis points out of the display. Flip the rear
+        // basis about the sensor's horizontal axis for unmirrored frames.
+        let attitude = imu.at(timestamp).map { front ? $0 * Q(angle:.pi,axis:[1,0,0]) : $0 }
         #else
         let attitude: Q? = nil
         #endif

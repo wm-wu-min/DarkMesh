@@ -10,7 +10,7 @@ DarkMesh turns real LiDAR depth measurements into a live point cloud or triangul
 
 ## Run on an iPhone
 
-You need an iPhone with rear LiDAR running iOS 17 or later and a Mac with Xcode and the iOS SDK. No third-party packages are required.
+You need an iPhone running iOS 17 or later with rear LiDAR or a compatible front TrueDepth camera and a Mac with Xcode and the iOS SDK. No third-party packages are required.
 
 ```sh
 git clone https://github.com/wm-wu-min/DarkMesh.git
@@ -29,6 +29,12 @@ Set your own development team and unique bundle identifier in the ignored local 
 4. Open the folder and choose **保存新副本** to save a copy before leaving the app or switching sensor modes. Export binary XYZ PLY, untextured OBJ and segmented CSV paths. Coordinates use metres in a right-handed, Y-up frame.
 
 The layers menu also offers **沿轨迹返程** to follow the latest continuous route segment. Tracking loss pauses guidance. Local projects can include an ARWorldMap for relocalization. Without a usable world map, a saved scan opens for viewing and export only.
+
+## Close-ups and moving objects
+
+Save your work before changing the camera. Select **设置 → 深度相机 → 前置 TrueDepth · 精扫** and start with an object about 20–50 cm from the front camera. Tap **单帧精扫** in Night Vision to inspect an isolated, full-resolution depth capture. Save or export it before leaving Map. For multiple views, use Scanner with reliable tracking. Front mode uses 3 mm voxels and a default 65 cm depth cutoff. Voxel size is not a measurement accuracy claim. It does not read Face ID enrollment data, log routes or support world-map relocalization.
+
+**复扫更新旧物体** in the Scanner layers menu is on by default. A rescan removes old geometry when new depth and its neighbors show a farther surface behind it. Missing depth, nearer occlusion and out-of-view regions are protected. Disable this switch to accumulate both positions. Expiry and memory limits still apply. Undo restores the previous scan.
 
 ## Tracking and limits
 

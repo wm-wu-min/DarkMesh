@@ -5,7 +5,8 @@ import simd
 final class Fusion {
     static let pointLimit = 240_000
     static let indexLimit = pointLimit * 9
-    private let voxel: Float = 0.025
+    private let voxel: Float
+    init(closeUp: Bool = false) { voxel = closeUp ? 0.003 : 0.025 }
 
     private var mesh = Geometry()
     private var lookup = [UInt64: UInt32]()
@@ -205,7 +206,8 @@ final class Fusion {
             let y = (k.w - k.y * local.y / z).rounded()
             guard x >= 1, y >= 1, x < Float(w-1), y < Float(h-1) else { continue }
             let j = Int(y)*w + Int(x)
-            let margin = z + (immediate ? max(0.06, 0.04*z) : max(0.10, 0.06*z))
+            let tolerance = voxel < 0.01 ? max(0.012, 0.025*z) : max(0.06, 0.04*z)
+            let margin = z + (immediate ? tolerance : max(tolerance*1.5,voxel*4))
             let through = offsets.allSatisfy { offset in
                 let depth = -grid.points[j + offset].z
                 return depth > margin && depth <= range
@@ -224,9 +226,10 @@ final class Fusion {
 
 extension Fusion {
     // Fraction of subsampled valid returns with a stored neighbor within
-    // 4 cm. Missing depth is excluded and cannot imply an open passage.
+    // the voxel-dependent tolerance. Missing depth is excluded and cannot imply an open passage.
     func overlap(_ grid: DepthGrid, pose: simd_float4x4, range: Float) -> Float? {
         var total = 0, recorded = 0
+        let radius = voxel * 1.6
         let step = max(1, Int(sqrt(Float(grid.points.count)/450)))
         for y in stride(from:0,to:grid.height,by:step) {
             for x in stride(from:0,to:grid.width,by:step) {
@@ -241,7 +244,7 @@ extension Fusion {
                         for k in -1...1 {
                             let offset = SIMD3(Float(i),Float(j),Float(k))*voxel
                             if let idx = lookup[key(q+offset)],
-                               simd_distance_squared(mesh.samples[Int(idx)].position,q) <= 0.0016 {
+                               simd_distance_squared(mesh.samples[Int(idx)].position,q) <= radius*radius {
                                 recorded += 1
                                 break neighbor
                             }

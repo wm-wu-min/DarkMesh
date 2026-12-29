@@ -30,6 +30,7 @@ private struct Sight: View {
     let cross: Bool
     let level: Bool
     let roll: Double
+    let closeUp: Bool
 
     var body: some View {
         ZStack {
@@ -46,7 +47,9 @@ private struct Sight: View {
                 Circle().frame(width: 3, height: 3)
             }
             if let d = distance {
-                Text(d.isFinite && d > 0 ? String(format: "%.2f m", d) : "— m")
+                Text(d.isFinite && d > 0
+                    ? (closeUp ? String(format:"%.1f cm", d*100) : String(format: "%.2f m", d))
+                    : (closeUp ? "— cm" : "— m"))
                     .font(.system(size: 14, weight: .semibold, design: .monospaced))
                     .foregroundStyle(d > 0 && d < 0.55 ? amber : .white)
                     .padding(.horizontal, 9).padding(.vertical, 4)
@@ -221,7 +224,7 @@ struct Interface: View {
                 MapGestures(panning: panning, send: send).ignoresSafeArea()
             } else {
                 Sight(distance: has(.distance) ? s.distance ?? .nan : nil, cross: has(.cross),
-                      level: has(.level), roll: Double(s.roll))
+                      level: has(.level), roll: Double(s.roll), closeUp:o.front)
                     .frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea()
             }
             GeometryReader { proxy in
@@ -231,7 +234,7 @@ struct Interface: View {
                     HStack(alignment: .top) {
                         readings
                         Spacer(minLength: 8)
-                        if has(.mini) && !inMap {
+                        if has(.mini) && !inMap && !o.front {
                             Button { choose(.map) } label: {
                                 RouteInset(stats: s, showPath: o.showPath)
                             }
@@ -301,13 +304,15 @@ struct Interface: View {
                         Button { send(.measure) } label: { Label("两点测量 · 标记准星",systemImage:"ruler") }
                     }
                     if !s.ruler.isEmpty { Button("清除测量") { send(.clearMeasure) } }
-                    Button { send(.guide) } label: {
-                        Label(s.guideText.isEmpty ? "沿轨迹返程" : "结束返程", systemImage: "arrow.uturn.backward.circle")
+                    if !o.front {
+                        Button { send(.guide) } label: {
+                            Label(s.guideText.isEmpty ? "沿轨迹返程" : "结束返程", systemImage: "arrow.uturn.backward.circle")
+                        }
                     }
                     Section("空间管理") {
                         if !inMap { Button(Confirm.erase.rawValue) { confirm = .erase } }
                         Button(Confirm.resetPath.rawValue) { confirm = .resetPath }
-                        Button(Confirm.clear.rawValue, role: .destructive) { confirm = .clear }
+                        if !s.singleFrame { Button(Confirm.clear.rawValue, role: .destructive) { confirm = .clear } }
                         Button(Confirm.resetAll.rawValue, role: .destructive) { confirm = .resetAll }
                     }
                 } label: { Glyph(icon: "square.3.layers.3d", label: "图层及空间管理") }
@@ -322,7 +327,11 @@ struct Interface: View {
 
     private var readings: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if has(.sensor) { Text(s.sensor) }
+            if s.singleFrame {
+                Text("单帧预览 · 离开地图前请保存").foregroundStyle(amber)
+            } else if o.front {
+                Text(String(format:"前置 TrueDepth · ≤ %.0f cm",o.nearLimit*100)).foregroundStyle(phosphor)
+            } else if has(.sensor) { Text(s.sensor) }
             if !s.reliable && !inMap && !s.path.isEmpty && !has(.travel) { Text("定位不稳 · 路径暂停").foregroundStyle(amber) }
             if has(.count) || has(.fps) {
                 HStack(spacing: 9) {
@@ -336,8 +345,8 @@ struct Interface: View {
             if scanning && has(.overlap), let fraction = s.overlap {
                 Text(String(format:"视野重合 %.0f%%",fraction*100)).foregroundStyle(phosphor)
             }
-            if has(.range) { Text(String(format: "扫描 %.1f m", o.scanRange)) }
-            if has(.travel) {
+            if has(.range) && !o.front { Text(String(format: "扫描 %.1f m", o.scanRange)) }
+            if has(.travel) && !o.front {
                 Text(String(format: "路径 %.1f  起点 %.1f m", s.travel, s.fromStart)).foregroundStyle(amber)
                 if !s.reliable && !s.path.isEmpty { Text("定位不稳 · 轨迹可能中断").foregroundStyle(amber) }
             }
@@ -372,6 +381,13 @@ struct Interface: View {
                     Image(systemName:"xmark.circle")
                 }.foregroundStyle(amber).padding(9).panel()
             }
+        }
+        if o.front && o.mode == .night {
+            Button { send(.closeUp) } label: {
+                Label("单帧精扫",systemImage:"camera.metering.center.weighted")
+                    .font(.subheadline.bold()).foregroundStyle(.black)
+                    .padding(.horizontal,20).frame(height:44).background(phosphor,in:Capsule())
+            }.disabled(s.busy)
         }
         if s.busy { ProgressView().tint(phosphor) }
         if !s.warning.isEmpty {
@@ -417,7 +433,9 @@ struct Interface: View {
                     Glyph(icon: panning ? "hand.draw" : "rotate.3d", label: "平移或旋转", active: panning)
                 }
                 Button { send(.top) } label: { Glyph(icon: "square.grid.3x3", label: "俯视") }
-                Button { send(.firstPerson) } label: { Glyph(icon: "eye", label: "第一人称", active: s.firstPerson) }
+                if !s.singleFrame {
+                    Button { send(.firstPerson) } label: { Glyph(icon: "eye", label: "第一人称", active: s.firstPerson) }
+                }
                 Button { send(.fit) } label: { Glyph(icon: "viewfinder", label: "查看全图") }
             }.panel()
         }
@@ -457,6 +475,7 @@ private struct ControlPanel: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var switching = false
+    @State private var pendingSource = DepthSource.automatic
     @State private var opening: URL?
 
     var body: some View {
@@ -475,7 +494,12 @@ private struct ControlPanel: View {
         .onAppear { if panel == .projects { model.command(.list) } }
         .alert("切换传感器会丢弃当前地图与路径", isPresented: $switching) {
             Button("切换并重置", role: .destructive) {
-                model.options.directDepth.toggle()
+                var options = model.options
+                options.source = pendingSource
+                options.mode = .night
+                options.paused = false
+                options.style = pendingSource == .trueDepth ? .points : .wire
+                model.options = options
                 dismiss()
             }
             Button("取消", role: .cancel) {}
@@ -546,11 +570,20 @@ private struct ControlPanel: View {
         Section {
             NavigationLink("抬头显示") { hud }
             select("性能偏好", $model.options.quality)
-            Toggle("直连 LiDAR + 惯性辅助", isOn: Binding(
-                get: { model.options.directDepth }, set: { _ in switching = true }
-            ))
+            Picker("深度相机", selection: Binding(
+                get: { model.options.source }, set: { source in
+                    if source != model.options.source { pendingSource = source; switching = true }
+                }
+            )) {
+                ForEach(DepthSource.allCases,id: \.self) { source in Text(source.rawValue).tag(source) }
+            }
+            if model.options.front {
+                slider("前置精扫距离", $model.options.nearLimit, 0.25...1, " m")
+            }
         } footer: {
-            Text("默认使用 ARKit。极暗时可尝试直连，定位可能漂移。空白区域代表未知，玻璃、镜面和细小物体可能漏检，请勿依赖本应用判断通行安全。")
+            Text(model.options.front
+                 ? "物体朝向屏幕上方的前置镜头。建议先试 20–50 cm。在夜视中点单帧精扫，或切到扫描进行多角度融合。建图只使用深度，不读取 Face ID 身份信息。"
+                 : "默认使用 ARKit。极暗时可尝试直连。选择前置 TrueDepth 可精扫小物体。空白区域代表未知，请勿依赖本应用判断通行安全。")
         }
         Section("空间与路径") {
             Toggle("空间记忆", isOn: $model.options.memory)
@@ -562,11 +595,13 @@ private struct ControlPanel: View {
                 Text("10 分钟").tag(Float(600))
                 Text("1 小时").tag(Float(3600))
             }
-            Toggle("记录路径", isOn: $model.options.record)
-            Toggle("显示路径", isOn: $model.options.showPath)
-            Button(model.stats.guideText.isEmpty ? "沿轨迹返程" : "结束返程") {
-                model.command(.guide)
-                dismiss()
+            if !model.options.front {
+                Toggle("记录路径", isOn: $model.options.record)
+                Toggle("显示路径", isOn: $model.options.showPath)
+                Button(model.stats.guideText.isEmpty ? "沿轨迹返程" : "结束返程") {
+                    model.command(.guide)
+                    dismiss()
+                }
             }
         }
         Section {
@@ -581,14 +616,14 @@ private struct ControlPanel: View {
         Section("扫描") {
             select("扫描动画", $model.options.sweep)
             slider("扫描速度", $model.options.speed, 0.25...3, "×")
-            slider("扫描范围", $model.options.scanRange, 0.5...8, " m")
+            if !model.options.front { slider("扫描范围", $model.options.scanRange, 0.5...8, " m") }
         }
         Section("显示") {
             select("渲染方式", $model.options.style)
-            slider("显示距离", $model.options.displayRange, 0.5...8, " m")
+            if !model.options.front { slider("显示距离", $model.options.displayRange, 0.5...8, " m") }
             slider("亮度", $model.options.brightness, 0.2...2)
             slider("发光", $model.options.glow, 0...1)
-            slider("摄像头混合", $model.options.camera, 0...1)
+            if !model.options.front { slider("摄像头混合", $model.options.camera, 0...1) }
         }
         Section("点云") {
             select("颜色", $model.options.pointTint)

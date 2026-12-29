@@ -33,6 +33,12 @@ enum Tint: String, Codable, CaseIterable {
 enum HUD: String, Codable, CaseIterable {
     case overlap = "视野实测重合率", cross = "准星", distance = "测距", level = "水平仪", pitch = "俯仰", roll = "横滚", heading = "相对朝向", mode = "模式", fps = "帧率", tracking = "定位", quality = "可信度", count = "点数", range = "扫描范围", travel = "里程与起点", mini = "小地图", sensor = "传感器"
 }
+enum DepthSource: String, CaseIterable {
+    case automatic = "后置 LiDAR · 自动"
+    case lidar = "后置 LiDAR · 直连"
+    case trueDepth = "前置 TrueDepth · 精扫"
+}
+
 struct Options: Codable, Equatable {
     var mode = Mode.night
     var style = Style.wire
@@ -44,6 +50,22 @@ struct Options: Codable, Equatable {
     var memory = true, history = true, record = true, showPath = true, paused = false
     var hud: Set<HUD> = [.overlap,.cross,.distance,.mode,.tracking,.count,.mini,.travel]
     var directDepth = false
+    private var frontDepth: Bool?
+    private var closeRange: Float?
+    var front: Bool { frontDepth == true }
+    var source: DepthSource {
+        get { front ? .trueDepth : directDepth ? .lidar : .automatic }
+        set {
+            frontDepth = newValue == .trueDepth
+            directDepth = newValue != .automatic
+        }
+    }
+    var nearLimit: Float {
+        get { closeRange ?? 0.65 }
+        set { closeRange = min(1.0,max(0.25,newValue)) }
+    }
+    var captureLimit: Float { front ? nearLimit : scanRange }
+    var visibleLimit: Float { front ? nearLimit : displayRange }
     // Optional backing keeps preferences written by earlier builds decodable.
     private var replaceOnRescan: Bool?
     var updateMovedObjects: Bool {
@@ -52,6 +74,7 @@ struct Options: Codable, Equatable {
     }
 }
 struct Stats {
+    var singleFrame = false
     var overlap: Float?
     var guideText = ""
     var ruler = ""
@@ -65,7 +88,7 @@ struct Stats {
     var extent = "", busy = false
 }
 enum Action {
-    case measure, clearMeasure, guide, scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry
+    case closeUp, measure, clearMeasure, guide, scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry
     case rotate(CGSize), pan(CGSize), zoom(CGFloat), top, firstPerson, fit
     case list, save(String), load(URL), export
 }

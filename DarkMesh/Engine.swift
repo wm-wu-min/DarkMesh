@@ -30,7 +30,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var correction = RouteCorrection()
     private var lastCorrection: Double = 0
     let tracker = Tracker()
-    let passive = Fusion(), scans = Fusion()
+    var passive = Fusion(), scans = Fusion()
+    private var nearDepth: CVPixelBuffer?
     var fusion: Fusion { manual ? scans : passive }
     var session = ARSession()
     var scene = SceneState(), stats = Stats()
@@ -49,11 +50,19 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             model.options = options
             scene.options = options
         }
+        // Optional field-test launch selects the actual front camera. Do not
+        // overwrite the user's saved source just by launching from Xcode.
+        if CommandLine.arguments.contains("--front-depth") {
+            model.options.source = .trueDepth
+            model.options.style = .points
+            scene.options = model.options
+        }
+        if o.front { scans = Fusion(closeUp:true); passive = Fusion(closeUp:true) }
         UserDefaults.standard.set(true,forKey:"overlapMigrated")
         model.command = { [weak self] action in
             self?.worker.async { self?.handle(action) }
         }
-        subscription = model.$options.removeDuplicates().sink { [weak self] value in
+        subscription = model.$options.removeDuplicates().dropFirst().sink { [weak self] value in
             UserDefaults.standard.set(try? JSONEncoder().encode(value),forKey:"options")
             self?.worker.async { self?.apply(value) }
         }
@@ -65,7 +74,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         worker.async { self.fatalRender = message; self.publish(force:true) }
     }
     func publish(force: Bool = false) {
-        lock.lock(); latest = scene; lock.unlock()
+        var snapshot = scene
+        if stats.singleFrame {
+            snapshot.path = []
+            snapshot.marks = []
+            snapshot.reliable = false
+        }
+        lock.lock(); latest = snapshot; lock.unlock()
         let now = CACurrentMediaTime()
         if force || now-lastHUD >= 0.1 {
             lastHUD = now
@@ -100,7 +115,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) vertices=\(fusion.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
             }
             publish()
@@ -121,7 +136,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if guide.status != .idle { stats.guideText = "返程暂停 · 等待定位" }
         stats.distance = nil; scene.reliable = false; scene.image = nil
         scene.live = Geometry(); scene.sequence += 1
-        lastGrid = nil; hit = nil; breakPath = true
+        lastGrid = nil; nearDepth = nil; hit = nil; breakPath = true
         finishScan()
     }
 
@@ -138,7 +153,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     func start() {
         guard active, !running else { return }
         stats.warning = ""
-        stats.sensor = o.directDepth ? "LiDAR · IMU" : "LiDAR · ARKit"
+        stats.sensor = o.source.rawValue
         let auth = AVCaptureDevice.authorizationStatus(for:.video)
         if auth == .notDetermined {
             AVCaptureDevice.requestAccess(for:.video) { [weak self] _ in
@@ -173,15 +188,26 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         publish(force:true)
     }
     private func startDirect() {
-        stats.sensor = o.directDepth ? "LiDAR · IMU" : "LiDAR · 自动直连"
-        let capture = DirectCapture()
+        stats.sensor = o.front ? "TrueDepth · 前置" : o.directDepth ? "LiDAR · IMU" : "LiDAR · 自动直连"
+        let capture = DirectCapture(front:o.front)
+        capture.rejected = { [weak self,weak capture] reason in
+            guard let self, self.running, self.direct === capture else { return }
+            if self.stats.warning != reason { print("DarkMesh: \(reason)") }
+            self.invalidate("深度未标定")
+            self.stats.warning = reason
+            self.publish()
+        }
         direct = capture
         capture.receive = { [weak self,weak capture] depth,lens,time,image in
             guard let self, self.running, self.direct === capture else { return }
             self.receive(depth,nil,lens,time,image,nil)
         }
         do { try capture.start(on:worker) }
-        catch { stop(); stats.warning = error.localizedDescription }
+        catch {
+            stop()
+            stats.warning = error.localizedDescription
+            print("DarkMesh capture unavailable: \(stats.warning)")
+        }
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
@@ -244,13 +270,15 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if now-scene.timestamp < (hot || o.quality == .eco ? 0.030 : 0.010) { return }
         guard CVPixelBufferGetPixelFormatType(depth) == kCVPixelFormatType_DepthFloat32 else { return }
         let width = CVPixelBufferGetWidth(depth)
-        let target: Float = hot || o.quality == .eco ? 92 : o.quality == .high || o.mode == .scanner ? 256 : 150
+        let lowPower = hot || o.quality == .eco
+        let target: Float = o.front ? (lowPower ? 160 : 320) :
+            (lowPower ? 92 : o.quality == .high || o.mode == .scanner ? 256 : 150)
         let factor = o.style == .points ? 1 : o.complexity
         let step = max(1,Int((Float(width)/(target*sqrt(factor))).rounded()))
-        let (grid,center) = lens.grid(depth,confidence:confidence,step:step,limit:max(o.displayRange,o.scanRange))
+        let (grid,center) = lens.grid(depth,confidence:confidence,step:step,limit:max(o.visibleLimit,o.captureLimit))
         let validCount = grid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) }
         if validCount > 0 { lastUsable = now }
-        let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp)
+        let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front)
         scene.lens = lens
         scene.timestamp = now
         scene.pose = result.pose
@@ -268,6 +296,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.distance = center.map { simd_length($0) }
         hit = center.map { (scene.pose * SIMD4($0,1)).xyz }
         lastGrid = grid
+        nearDepth = o.front && o.mode == .night ? depth : nil
         sensorCount += 1
         let forward = -scene.pose[2].xyz
         stats.position = scene.pose[3].xyz
@@ -276,11 +305,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let angle = atan2(scene.pose[0].y,scene.pose[1].y)*180 / Float.pi
         let bias: Float = orientation == .portrait ? 90 : orientation == .landscapeLeft ? 180 : 0
         stats.roll = (angle + bias + 540).truncatingRemainder(dividingBy:360)-180
-        updatePath(now)
-        updateGuide()
+        if !o.front { updatePath(now); updateGuide() }
         if scene.reliable && o.mode == .scanner && o.hud.contains(.overlap) {
             if now-lastOverlap > 0.4 {
-                stats.overlap = fusion.overlap(grid,pose:scene.pose,range:o.scanRange)
+                stats.overlap = fusion.overlap(grid,pose:scene.pose,range:o.captureLimit)
                 lastOverlap = now
             }
         } else { stats.overlap = nil }
@@ -291,14 +319,14 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             scene.sequence += 1
             if scene.reliable && o.memory && now-lastFusion > (hot ? 1.0 : 0.35) {
                 lastFusion = now
-                passive.integrate(grid,pose:scene.pose,time:time,range:o.scanRange)
+                passive.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit)
                 refresh()
             }
             stats.count = validCount
         } else if hold && scene.reliable && now-scanTime > max(hot ? 0.35 : 0.1,0.24/Double(o.speed)) {
             capture(grid,now)
         }
-        if o.retention > 0 && now-lastExpiry > 2 && !readOnly {
+        if o.retention > 0 && now-lastExpiry > 2 && !readOnly && !stats.singleFrame {
             lastExpiry = now
             let before = fusion.count
             for f in [scans,passive] { f.expire(before:time-o.retention) }
@@ -314,7 +342,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
     func fit() {
         scene.firstPerson = false
-        stats.extent = scene.orbit.fit(scene.memory,path:scene.path)
+        stats.extent = scene.orbit.fit(scene.memory,path:stats.singleFrame ? [] : scene.path)
+        if stats.singleFrame {
+            scene.orbit.yaw = 0; scene.orbit.pitch = 0
+        }
         if !scene.memory.samples.isEmpty {
             stats.extent += " · " + String(scene.memory.indices.count/3) + " 面"
         }
@@ -338,7 +369,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     private func capture(_ grid: DepthGrid,_ now: Double) {
         scene.scanView = scene.pose.inverse
-        scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.scanRange,
+        scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.captureLimit,
                         policy: o.updateMovedObjects ? .rescan : .accumulate)
         scanTime = now
         lastOverlap = 0
@@ -382,7 +413,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         readOnly = false
         initialMap = nil
         tracker.reset()
-        scans.clear(); passive.clear()
+        stats.singleFrame = false
+        scans = Fusion(closeUp:o.front); passive = Fusion(closeUp:o.front)
         scene.marks = []; stats.ruler = ""
         scene.path = []
         stats.travel = 0; stats.fromStart = 0
@@ -396,10 +428,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         scene.options = value
         if value.paused || value.mode != .scanner { finishScan() }
         if value.mode != .map { manual = value.mode == .scanner || readOnly }
-        if old.directDepth != value.directDepth {
+        if old.source != value.source {
             resetWorld(); start()
         }
         if old.mode != value.mode {
+            stats.singleFrame = false
             refresh()
             if value.mode == .map { fit() }
             if value.mode != .night { scene.live = Geometry(); scene.image = nil }
@@ -407,17 +440,51 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         publish(force:true)
     }
 
+    // A one-shot model uses its own optical frame. It never writes an
+    // untracked pose into the multi-view map or includes a world-space route.
+    private func closeUp() {
+        guard o.front, o.mode == .night, let buffer = nearDepth,
+              CACurrentMediaTime()-scene.timestamp < 0.35 else {
+            notice("等待新鲜的前置深度帧"); return
+        }
+        let (grid,_) = scene.lens.grid(buffer,confidence:nil,step:1,limit:o.nearLimit)
+        let still = Fusion(closeUp:true)
+        let angle: Float = orientation == .portrait ? -.pi/2 : orientation == .landscapeLeft ? .pi : 0
+        let transform = simd_float4x4(simd_quatf(angle:angle,axis:[0,0,1]))
+        still.integrate(grid,pose:transform,time:seconds(CACurrentMediaTime()),range:o.nearLimit,policy:.accumulate)
+        guard still.count >= 20 else { notice("有效深度不足 · 调整物体与屏幕的距离"); return }
+        print("DarkMesh TrueDepth single frame: vertices=\(still.count) faces=\(still.geometry().indices.count/3)")
+        stats.singleFrame = true
+        scene.memory = still.geometry()
+        scene.revision += 1
+        stats.count = still.count
+        scene.live = Geometry()
+        nearDepth = nil
+        scene.options.mode = .map
+        scene.options.style = .points
+        fit()
+        let settings = scene.options
+        DispatchQueue.main.async { [model] in
+            model.options = settings
+            UIImpactFeedbackGenerator(style:.medium).impactOccurred()
+        }
+        notice("单帧模型 · 可旋转查看，点文件夹保存")
+    }
+
     private func handle(_ action: Action) {
         switch action {
+        case .closeUp: closeUp()
         case .measure:
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.22, let hit,
-                  o.mode != .map, let distance = stats.distance, distance <= o.displayRange else {
+                  o.mode != .map, let distance = stats.distance, distance <= o.visibleLimit else {
                 notice("需要稳定定位和准星处的实时深度"); return
             }
             if scene.marks.count == 2 { scene.marks.removeAll() }
             scene.marks.append(hit)
             if let first = scene.marks.first, scene.marks.count == 2 {
-                stats.ruler = String(format:"两点 %.2f m · 高差 %.2f m",simd_distance(first,hit),abs(first.y-hit.y))
+                stats.ruler = o.front
+                    ? String(format:"两点 %.1f cm · 高差 %.1f cm",simd_distance(first,hit)*100,abs(first.y-hit.y)*100)
+                    : String(format:"两点 %.2f m · 高差 %.2f m",simd_distance(first,hit),abs(first.y-hit.y))
             } else { stats.ruler = "已标记 A · 瞄准后点此标记 B" }
             DispatchQueue.main.async { UIImpactFeedbackGenerator(style:.light).impactOccurred() }
         case .clearMeasure: scene.marks = []; stats.ruler = ""
@@ -433,7 +500,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let grid = lastGrid else {
                 notice("定位不稳，未写入 · 请缓慢对准有立体细节的区域"); return
             }
-            guard grid.points.contains(where: { $0.z < 0 && -$0.z <= o.scanRange }) else {
+            guard grid.points.contains(where: { $0.z < 0 && -$0.z <= o.captureLimit }) else {
                 notice("范围内没有有效深度"); return
             }
             scans.beginScan(); hold = true
@@ -444,7 +511,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             finishScan()
             guard scans.canUndo else { notice("没有可撤销的扫描"); return }
             scans.undo(); refresh()
-        case .clear: finishScan(); fusion.clear(); refresh()
+        case .clear:
+            if stats.singleFrame { notice("返回夜视即可退出单帧预览"); return }
+            finishScan(); fusion.clear(); refresh()
         case .erase:
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let hit else { notice("准星处无可靠测量"); return }
             fusion.erase(center:hit,radius:0.5); refresh()
@@ -473,7 +542,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         case .top: scene.firstPerson = false; scene.orbit.pitch = -.pi/2; scene.orbit.yaw = 0
         case .fit: fit()
         case .firstPerson:
-            if !scene.reliable { notice("需要可靠定位才能使用第一人称"); return }
+            if stats.singleFrame || !scene.reliable { notice("需要可靠定位才能使用第一人称"); return }
             scene.firstPerson.toggle()
         default: project(action)
         }

@@ -28,7 +28,7 @@ extension Engine {
     func project(_ action: Action) {
         if case .list = action { listProjects(); return }
         guard !stats.busy else { return }
-        let geometry = scene.memory, path = scene.path, version = generation
+        let geometry = scene.memory, path = stats.singleFrame ? [] : scene.path, version = generation
         stats.busy = true
         switch action {
         case .export:
@@ -68,6 +68,7 @@ extension Engine {
                     worker.async { [self] in
                         stats.busy = false
                         guard generation == version else { notice("坐标系已变更，取消加载"); return }
+                        scene.options.source = .automatic
                         resetWorld()
                         var g = stored.geometry
                         let time = seconds(CACurrentMediaTime())-4
@@ -77,7 +78,6 @@ extension Engine {
                             initialMap = map
                             tracker.reset(worldFromAR:matrix)
                         } else { readOnly = true }
-                        scene.options.directDepth = false
                         scene.options.mode = .map
                         scene.options.history = true
                         scene.options.style = .points

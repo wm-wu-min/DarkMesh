@@ -222,3 +222,35 @@ final class Fusion {
         }
     }
 }
+
+extension Fusion {
+    // Fraction of subsampled valid returns with a stored neighbor within
+    // 4 cm. Missing depth is excluded and cannot imply an open passage.
+    func overlap(_ grid: DepthGrid, pose: simd_float4x4, range: Float) -> Float? {
+        var total = 0, recorded = 0
+        let step = max(1, Int(sqrt(Float(grid.points.count)/450)))
+        for y in stride(from:0,to:grid.height,by:step) {
+            for x in stride(from:0,to:grid.width,by:step) {
+                let p = grid.points[y*grid.width+x]
+                guard p.z < 0, -p.z <= range else { continue }
+                let v = pose * SIMD4(p,1)
+                let q = SIMD3(v.x,v.y,v.z)
+                guard simd_length_squared(q) < 4e8 else { continue }
+                total += 1
+                neighbor: for i in -1...1 {
+                    for j in -1...1 {
+                        for k in -1...1 {
+                            let offset = SIMD3(Float(i),Float(j),Float(k))*voxel
+                            if let idx = lookup[key(q+offset)],
+                               simd_distance_squared(mesh.samples[Int(idx)].position,q) <= 0.0016 {
+                                recorded += 1
+                                break neighbor
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return total >= 12 ? Float(recorded)/Float(total) : nil
+    }
+}

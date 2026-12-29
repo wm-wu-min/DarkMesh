@@ -13,6 +13,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var latest: SceneState?
     private var subscription: AnyCancellable?
     private var direct: DirectCapture?
+    var usingDirect: Bool { direct != nil }
+    private var attemptedFallback = false
+    private var lastUsable: Double = 0
     private var active = false, running = false, startStamp: Double = 0
     private var lastHUD: Double = 0, lastExpiry: Double = 0, lastFusion: Double = 0
     private var noticeEnd: Double = 0, logTime: Double = 0, sensorCount = 0
@@ -21,6 +24,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var hit: SIMD3<Float>?, lastGrid: DepthGrid?
     private var lastRouteTime: Double = 0, breakPath = false
     private var manual = false, hold = false, scanTime: Double = 0
+    private var guide = ReturnGuide()
+    private var lastOverlap: Double = 0
+    private var routeAnchors: [ARAnchor] = []
+    private var correction = RouteCorrection()
+    private var lastCorrection: Double = 0
     let tracker = Tracker()
     let passive = Fusion(), scans = Fusion()
     var fusion: Fusion { manual ? scans : passive }
@@ -35,11 +43,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if let stored = UserDefaults.standard.data(forKey:"options"),
            var options = try? JSONDecoder().decode(Options.self,from:stored) {
             if options.mode != .night { options.style = .wire }
+            if !UserDefaults.standard.bool(forKey:"overlapMigrated") { options.hud.insert(.overlap) }
             options.mode = .night
             options.paused = false
             model.options = options
             scene.options = options
         }
+        UserDefaults.standard.set(true,forKey:"overlapMigrated")
         model.command = { [weak self] action in
             self?.worker.async { self?.handle(action) }
         }
@@ -79,12 +89,18 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             stats.fps = fps
             self.orientation = orientation
             let now = CACurrentMediaTime()
-            if running && now-max(scene.timestamp,startStamp) > 2 {
+            if running && now-max(lastUsable,startStamp) > 2.5 && !usingDirect && !attemptedFallback {
+                attemptedFallback = true
+                session.pause()
+                invalidate("正在切换深度源")
+                startStamp = now
+                startDirect()
+            } else if running && now-max(scene.timestamp,startStamp) > 2.5 {
                 invalidate("深度中断")
-                stats.warning = o.directDepth ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
+                stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) vertices=\(fusion.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) vertices=\(fusion.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
             }
             publish()
@@ -100,6 +116,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     func invalidate(_ label: String) {
         stats.tracking = label; stats.reliable = false; stats.quality = 0
+        stats.guideBearing = nil
+        stats.overlap = nil
+        if guide.status != .idle { stats.guideText = "返程暂停 · 等待定位" }
         stats.distance = nil; scene.reliable = false; scene.image = nil
         scene.live = Geometry(); scene.sequence += 1
         lastGrid = nil; hit = nil; breakPath = true
@@ -110,6 +129,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         running = false
         session.pause()
         direct?.session.stopRunning()
+        direct = nil
         tracker.stop()
         invalidate("已暂停")
         publish(force:true)
@@ -137,15 +157,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         startStamp = CACurrentMediaTime()
         running = true
         tracker.start()
+        attemptedFallback = false
         if o.directDepth {
-            let capture = DirectCapture()
-            direct = capture
-            capture.receive = { [weak self,weak capture] depth,lens,time,image in
-                guard let self, self.running, self.direct === capture else { return }
-                self.receive(depth,nil,lens,time,image,nil)
-            }
-            do { try capture.start(on:worker) }
-            catch { stop(); stats.warning = error.localizedDescription }
+            startDirect()
         } else {
             session.delegate = self
             session.delegateQueue = worker
@@ -158,29 +172,69 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         }
         publish(force:true)
     }
+    private func startDirect() {
+        stats.sensor = o.directDepth ? "LiDAR · IMU" : "LiDAR · 自动直连"
+        let capture = DirectCapture()
+        direct = capture
+        capture.receive = { [weak self,weak capture] depth,lens,time,image in
+            guard let self, self.running, self.direct === capture else { return }
+            self.receive(depth,nil,lens,time,image,nil)
+        }
+        do { try capture.start(on:worker) }
+        catch { stop(); stats.warning = error.localizedDescription }
+    }
+
     func session(_ session: ARSession, didFailWithError error: Error) {
-        guard self.session === session else { return }
-        stop()
-        stats.warning = error.localizedDescription
+        guard self.session === session, !usingDirect, active else { return }
+        if !attemptedFallback && AVCaptureDevice.authorizationStatus(for:.video) == .authorized {
+            attemptedFallback = true
+            invalidate("ARKit 不可用")
+            startStamp = CACurrentMediaTime()
+            startDirect()
+        } else {
+            stop()
+            stats.warning = error.localizedDescription
+        }
         publish(force:true)
     }
     func sessionWasInterrupted(_ session: ARSession) {
-        guard self.session === session else { return }
+        guard self.session === session, !usingDirect, active else { return }
         invalidate("会话中断")
         publish(force:true)
     }
     func sessionInterruptionEnded(_ session: ARSession) {
-        guard self.session === session else { return }
+        guard self.session === session, !usingDirect, active else { return }
         running = false; start()
     }
     func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard running, !o.directDepth, session === self.session, let depth = frame.sceneDepth else { return }
+        guard running, !usingDirect, session === self.session, let depth = frame.sceneDepth else { return }
         let camera = frame.camera
         var pose: simd_float4x4?
         if case .normal = camera.trackingState { pose = camera.transform }
         receive(depth.depthMap,depth.confidenceMap,Lens(camera.intrinsics,camera.imageResolution),
                 frame.timestamp,frame.capturedImage,pose)
+        if let pose, scene.reliable, o.record, let alignment = tracker.worldFromAR,
+           !scene.path.isEmpty, frame.timestamp-lastCorrection > 1 {
+            lastCorrection = frame.timestamp
+            let index = scene.path.count-1
+            if index > (correction.controls.last?.index ?? -16)+12 {
+                if routeAnchors.count == 96 {
+                    session.remove(anchor:routeAnchors.removeFirst())
+                    correction.controls.removeFirst()
+                }
+                let anchor = ARAnchor(name:"DarkMesh.route",transform:pose)
+                session.add(anchor:anchor)
+                routeAnchors.append(anchor)
+                correction.controls.append(.init(index:index,original:(alignment*pose)[3].xyz))
+            }
+            var estimates = [UUID:SIMD3<Float>]()
+            for anchor in frame.anchors where anchor.name == "DarkMesh.route" {
+                estimates[anchor.identifier] = (alignment * anchor.transform)[3].xyz
+            }
+            let locations = routeAnchors.map { estimates[$0.identifier] }
+            if correction.apply(locations,to:&scene.path) { recalculateDistance() }
+        }
     }
 
     private func receive(_ depth: CVPixelBuffer,_ confidence: CVPixelBuffer?,_ lens: Lens,
@@ -194,13 +248,20 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let factor = o.style == .points ? 1 : o.complexity
         let step = max(1,Int((Float(width)/(target*sqrt(factor))).rounded()))
         let (grid,center) = lens.grid(depth,confidence:confidence,step:step,limit:max(o.displayRange,o.scanRange))
+        let validCount = grid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) }
+        if validCount > 0 { lastUsable = now }
         let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp)
         scene.lens = lens
         scene.timestamp = now
         scene.pose = result.pose
         scene.reliable = result.reliable && !readOnly
         scene.image = o.camera > 0 && o.mode == .night ? image : nil
-        stats.warning = ""
+        if !o.directDepth && usingDirect {
+            stats.warning = "已直连 LiDAR · 点此恢复 ARKit"
+        } else if o.directDepth && result.label == "等待重定位" {
+            stats.warning = ""
+            if now > noticeEnd { notice("直连被中断 · 保存后请重建坐标系") }
+        } else { stats.warning = "" }
         stats.reliable = scene.reliable
         stats.tracking = readOnly ? "历史地图 · 只读" : result.label
         stats.quality = readOnly ? 0 : result.quality
@@ -216,6 +277,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let bias: Float = orientation == .portrait ? 90 : orientation == .landscapeLeft ? 180 : 0
         stats.roll = (angle + bias + 540).truncatingRemainder(dividingBy:360)-180
         updatePath(now)
+        updateGuide()
+        if scene.reliable && o.mode == .scanner && o.hud.contains(.overlap) {
+            if now-lastOverlap > 0.4 {
+                stats.overlap = fusion.overlap(grid,pose:scene.pose,range:o.scanRange)
+                lastOverlap = now
+            }
+        } else { stats.overlap = nil }
         let time = seconds(now)
         if o.mode == .night {
             scene.live.samples = grid.points.map { Sample(position:(scene.pose*SIMD4($0,1)).xyz,time:time) }
@@ -226,7 +294,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 passive.integrate(grid,pose:scene.pose,time:time,range:o.scanRange)
                 refresh()
             }
-            stats.count = grid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) }
+            stats.count = validCount
         } else if hold && scene.reliable && now-scanTime > max(hot ? 0.35 : 0.1,0.24/Double(o.speed)) {
             capture(grid,now)
         }
@@ -247,6 +315,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     func fit() {
         scene.firstPerson = false
         stats.extent = scene.orbit.fit(scene.memory,path:scene.path)
+        if !scene.memory.samples.isEmpty {
+            stats.extent += " · " + String(scene.memory.indices.count/3) + " 面"
+        }
     }
 
     private func updatePath(_ now: Double) {
@@ -269,15 +340,41 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         scene.scanView = scene.pose.inverse
         scans.integrate(grid,pose:scene.pose,time:seconds(now),range:o.scanRange)
         scanTime = now
+        lastOverlap = 0
         refresh()
     }
     private func finishScan() {
         if hold { scans.endScan() }
         hold = false
     }
+    private func updateGuide() {
+        guide.update(position:stats.position,heading:stats.heading,reliable:scene.reliable && abs(stats.pitch)<75)
+        stats.guideBearing = nil
+        switch guide.status {
+        case .idle: stats.guideText = ""
+        case .guiding:
+            stats.guideText = String(format:"循迹返程 · 约 %.1f m",guide.remaining)
+            stats.guideBearing = guide.bearing
+        case .uncertain: stats.guideText = "返程暂停 · 请确认定位与轨迹"
+        case .reached: stats.guideText = "已接近记录起点"
+        case .gap: stats.guideText = "轨迹不足或中断 · 停止指引"
+        }
+    }
+
+    private func resetPath() {
+        guide = ReturnGuide()
+        updateGuide()
+        for anchor in routeAnchors { session.remove(anchor:anchor) }
+        routeAnchors.removeAll()
+        correction = RouteCorrection()
+        scene.path = []
+        stats.travel = 0; stats.fromStart = 0
+    }
+
     func resetWorld() {
         generation += 1
         stop()
+        resetPath()
         session.delegate = nil
         session = ARSession()
         direct = nil
@@ -285,6 +382,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         initialMap = nil
         tracker.reset()
         scans.clear(); passive.clear()
+        scene.marks = []; stats.ruler = ""
         scene.path = []
         stats.travel = 0; stats.fromStart = 0
         scene.firstPerson = false
@@ -296,7 +394,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let old = o
         scene.options = value
         if value.paused || value.mode != .scanner { finishScan() }
-        if value.mode != .map { manual = value.mode == .scanner }
+        if value.mode != .map { manual = value.mode == .scanner || readOnly }
         if old.directDepth != value.directDepth {
             resetWorld(); start()
         }
@@ -310,7 +408,26 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     private func handle(_ action: Action) {
         switch action {
+        case .measure:
+            guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.22, let hit,
+                  o.mode != .map, let distance = stats.distance, distance <= o.displayRange else {
+                notice("需要稳定定位和准星处的实时深度"); return
+            }
+            if scene.marks.count == 2 { scene.marks.removeAll() }
+            scene.marks.append(hit)
+            if let first = scene.marks.first, scene.marks.count == 2 {
+                stats.ruler = String(format:"两点 %.2f m · 高差 %.2f m",simd_distance(first,hit),abs(first.y-hit.y))
+            } else { stats.ruler = "已标记 A · 瞄准后点此标记 B" }
+            DispatchQueue.main.async { UIImpactFeedbackGenerator(style:.light).impactOccurred() }
+        case .clearMeasure: scene.marks = []; stats.ruler = ""
+        case .guide:
+            if guide.status == .idle {
+                guard scene.reliable && scene.path.count >= 2 else { notice("需要可靠定位和连续轨迹"); return }
+                guide.begin(scene.path)
+            } else { guide = ReturnGuide() }
+            updateGuide()
         case .scanStart:
+            if !o.history { notice("历史显示已关闭 · 可在图层中开启") }
             guard !o.paused, o.mode == .scanner, !hold else { return }
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let grid = lastGrid else {
                 notice("定位不稳，未写入 · 请缓慢对准有立体细节的区域"); return
@@ -328,11 +445,20 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             scans.undo(); refresh()
         case .clear: finishScan(); fusion.clear(); refresh()
         case .erase:
-            guard scene.reliable, let hit else { notice("准星处无可靠测量"); return }
+            guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let hit else { notice("准星处无可靠测量"); return }
             fusion.erase(center:hit,radius:0.5); refresh()
-        case .resetPath: scene.path = []; stats.travel = 0; stats.fromStart = 0
+        case .resetPath: resetPath()
         case .resetAll: resetWorld(); start()
-        case .retry: stop(); start()
+        case .retry:
+            // A source handover must preserve the motion reference for a
+            // simultaneous geometric alignment when visual tracking returns.
+            if usingDirect && !o.directDepth {
+                running = false
+                direct?.session.stopRunning()
+                direct = nil
+                invalidate("恢复 ARKit")
+                start()
+            } else { stop(); start() }
         case let .rotate(d):
             scene.firstPerson = false
             scene.orbit.yaw -= Float(d.width)*0.007
@@ -359,11 +485,15 @@ extension Engine {
         manual = true
         scans.restore(geometry)
         scene.path = path
+        recalculateDistance()
+        refresh()
+        fit()
+    }
+    func recalculateDistance() {
+        let path = scene.path
         stats.travel = zip(path,path.dropFirst()).reduce(0) {
             let d = simd_distance($1.0,$1.1)
             return $0 + (d.isFinite ? d : 0)
         }
-        refresh()
-        fit()
     }
 }

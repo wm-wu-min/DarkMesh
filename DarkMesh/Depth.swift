@@ -16,13 +16,19 @@ struct Lens {
     }
 
     func grid(_ depth: CVPixelBuffer, confidence: CVPixelBuffer?, step: Int, limit: Float) -> (DepthGrid, SIMD3<Float>?) {
-        CVPixelBufferLockBaseAddress(depth, .readOnly)
+        let w = CVPixelBufferGetWidth(depth), h = CVPixelBufferGetHeight(depth)
+        let empty = DepthGrid(width:0,height:0,points:[],triangles:[])
+        guard w >= 3, h >= 3, step > 0, step <= min(w,h), fx > 0, fy > 0,
+              CVPixelBufferGetPixelFormatType(depth) == kCVPixelFormatType_DepthFloat32 else { return (empty,nil) }
+        if let confidence {
+            guard CVPixelBufferGetWidth(confidence) == w, CVPixelBufferGetHeight(confidence) == h else { return (empty,nil) }
+        }
+        guard CVPixelBufferLockBaseAddress(depth,.readOnly) == kCVReturnSuccess else { return (empty,nil) }
         if let confidence { CVPixelBufferLockBaseAddress(confidence, .readOnly) }
         defer {
             CVPixelBufferUnlockBaseAddress(depth, .readOnly)
             if let confidence { CVPixelBufferUnlockBaseAddress(confidence, .readOnly) }
         }
-        let w = CVPixelBufferGetWidth(depth), h = CVPixelBufferGetHeight(depth)
         let stride = CVPixelBufferGetBytesPerRow(depth)/4
         let z = CVPixelBufferGetBaseAddress(depth)!.assumingMemoryBound(to: Float.self)
         let c = confidence.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
@@ -121,6 +127,7 @@ final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         let choices = device.formats.flatMap { format in
             format.supportedDepthDataFormats.compactMap { d -> (AVCaptureDevice.Format, AVCaptureDevice.Format)? in
                 guard CMFormatDescriptionGetMediaSubType(d.formatDescription) == kCVPixelFormatType_DepthFloat32,
+                      CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                       !format.isVideoBinned else { return nil }
                 return (format,d)
             }

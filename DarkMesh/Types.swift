@@ -29,7 +29,7 @@ enum Tint: String, Codable, CaseIterable {
     }
 }
 enum HUD: String, Codable, CaseIterable {
-    case cross = "准星", distance = "测距", level = "水平仪", pitch = "俯仰", roll = "横滚", heading = "相对朝向", mode = "模式", fps = "帧率", tracking = "定位", quality = "可信度", count = "点数", range = "扫描范围", travel = "里程与起点", mini = "小地图", sensor = "传感器"
+    case overlap = "视野实测重合率", cross = "准星", distance = "测距", level = "水平仪", pitch = "俯仰", roll = "横滚", heading = "相对朝向", mode = "模式", fps = "帧率", tracking = "定位", quality = "可信度", count = "点数", range = "扫描范围", travel = "里程与起点", mini = "小地图", sensor = "传感器"
 }
 struct Options: Codable, Equatable {
     var mode = Mode.night
@@ -40,10 +40,14 @@ struct Options: Codable, Equatable {
     var speed: Float = 1, retention: Float = 0, camera: Float = 0
     var sweep = Sweep.radial, quality = Quality.auto
     var memory = true, history = true, record = true, showPath = true, paused = false
-    var hud: Set<HUD> = [.cross,.distance,.mode,.tracking,.count,.mini,.travel]
+    var hud: Set<HUD> = [.overlap,.cross,.distance,.mode,.tracking,.count,.mini,.travel]
     var directDepth = false
 }
 struct Stats {
+    var overlap: Float?
+    var guideText = ""
+    var ruler = ""
+    var guideBearing: Float?
     var distance: Float?, pitch: Float = 0, roll: Float = 0, heading: Float = 0
     var fps = 0, count = 0
     var tracking = "初始化", quality: Float = 0, reliable = false, sensor = "LiDAR"
@@ -53,7 +57,7 @@ struct Stats {
     var extent = "", busy = false
 }
 enum Action {
-    case scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry
+    case measure, clearMeasure, guide, scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry
     case rotate(CGSize), pan(CGSize), zoom(CGFloat), top, firstPerson, fit
     case list, save(String), load(URL), export
 }

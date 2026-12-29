@@ -56,7 +56,7 @@ extension Engine {
                     } catch { finishIO(error.localizedDescription) }
                 }
             }
-            if !o.directDepth, scene.reliable, transform != nil, let frame = session.currentFrame,
+            if !usingDirect, scene.reliable, transform != nil, let frame = session.currentFrame,
                frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending {
                 session.getCurrentWorldMap { map,_ in save(map) }
             } else { save(nil) }

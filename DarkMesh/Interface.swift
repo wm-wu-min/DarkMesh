@@ -294,6 +294,13 @@ struct Interface: View {
                         ForEach(Style.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     Toggle("显示历史空间", isOn: $model.options.history)
+                    if !inMap {
+                        Button { send(.measure) } label: { Label("两点测量 · 标记准星",systemImage:"ruler") }
+                    }
+                    if !s.ruler.isEmpty { Button("清除测量") { send(.clearMeasure) } }
+                    Button { send(.guide) } label: {
+                        Label(s.guideText.isEmpty ? "沿轨迹返程" : "结束返程", systemImage: "arrow.uturn.backward.circle")
+                    }
                     Section("空间管理") {
                         if !inMap { Button(Confirm.erase.rawValue) { confirm = .erase } }
                         Button(Confirm.resetPath.rawValue) { confirm = .resetPath }
@@ -313,11 +320,15 @@ struct Interface: View {
     private var readings: some View {
         VStack(alignment: .leading, spacing: 4) {
             if has(.sensor) { Text(s.sensor) }
+            if !s.reliable && !inMap && !s.path.isEmpty && !has(.travel) { Text("定位不稳 · 路径暂停").foregroundStyle(amber) }
             if has(.count) || has(.fps) {
                 HStack(spacing: 9) {
                     if has(.count) { Text("\(s.count) PTS") }
                     if has(.fps) { Text("\(s.fps) FPS") }
                 }
+            }
+            if scanning && has(.overlap), let fraction = s.overlap {
+                Text(String(format:"视野重合 %.0f%%",fraction*100)).foregroundStyle(phosphor)
             }
             if has(.range) { Text(String(format: "扫描 %.1f m", o.scanRange)) }
             if has(.travel) {
@@ -334,6 +345,28 @@ struct Interface: View {
     }
 
     @ViewBuilder private var feedback: some View {
+        if !s.ruler.isEmpty {
+            HStack(spacing:0) {
+                Button { send(.measure) } label: {
+                    Label(s.ruler,systemImage:"ruler").font(.caption.bold()).padding(.leading,12).frame(height:44)
+                }.disabled(inMap)
+                Button { send(.clearMeasure) } label: { Glyph(icon:"xmark.circle",label:"清除测量") }
+            }.foregroundStyle(.cyan).panel()
+        }
+        if !s.guideText.isEmpty {
+            Button { send(.guide) } label: {
+                HStack(spacing: 8) {
+                    if let angle = s.guideBearing {
+                        Image(systemName:"arrow.up").rotationEffect(.degrees(Double(angle)))
+                    }
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(s.guideText).font(.caption.bold())
+                        Text("仅指示历史轨迹 · 请确认前方安全").font(.system(size:10))
+                    }
+                    Image(systemName:"xmark.circle")
+                }.foregroundStyle(amber).padding(9).panel()
+            }
+        }
         if s.busy { ProgressView().tint(phosphor) }
         if !s.warning.isEmpty {
             let denied = AVCaptureDevice.authorizationStatus(for: .video) == .denied
@@ -525,6 +558,10 @@ private struct ControlPanel: View {
             }
             Toggle("记录路径", isOn: $model.options.record)
             Toggle("显示路径", isOn: $model.options.showPath)
+            Button(model.stats.guideText.isEmpty ? "沿轨迹返程" : "结束返程") {
+                model.command(.guide)
+                dismiss()
+            }
         }
         Section("扫描") {
             select("扫描动画", $model.options.sweep)

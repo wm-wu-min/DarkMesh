@@ -183,7 +183,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 points.append(SIMD4(p + f*scale,2)); points.append(SIMD4(p+x*scale*sign*0.45,2))
             }
         }
+        if state.marks.count == 2 {
+            points.append(SIMD4(state.marks[0],3))
+            points.append(SIMD4(state.marks[1],3))
+        }
         let lines = points.count
+        if state.marks.count == 1 { points.append(SIMD4(state.marks[0],3)) }
         if state.options.showPath,let start = state.path.first { points.append(SIMD4(start-offset,1)) }
         if orbit && state.reliable { points.append(SIMD4(state.pose[3].xyz,2)) }
         guard !points.isEmpty,let buffer = device.makeBuffer(bytes:points,length:points.count*16) else { return }

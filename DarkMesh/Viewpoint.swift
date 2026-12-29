@@ -56,6 +56,7 @@ struct SceneState {
     var revision = 0, sequence = 0
     var pose = matrix_identity_float4x4, scanView = matrix_identity_float4x4
     var path: [SIMD3<Float>] = []
+    var marks: [SIMD3<Float>] = []
     var reliable = false, firstPerson = false
     var image: CVPixelBuffer?
     var timestamp: Double = 0

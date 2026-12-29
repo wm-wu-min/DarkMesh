@@ -93,7 +93,7 @@ fragment float4 filmFragment(Film i [[stage_in]],constant Params& u [[buffer(2)]
 struct Trace { float4 position [[position]]; float4 color; float size [[point_size]]; };
 vertex Trace traceVertex(uint id [[vertex_id]], device const float4* points [[buffer(0)]],constant Params& u [[buffer(2)]]) {
     float4 p = points[id];
-    return {u.vp*float4(p.xyz,1), p.w==2 ? float4(0.97,0.99,1,1) : float4(1,0.64,0.11,1), p.w>0 ? 19.0f : 5.0f};
+    return {u.vp*float4(p.xyz,1), p.w==3 ? float4(0.14,0.85,1,1) : p.w==2 ? float4(0.97,0.99,1,1) : float4(1,0.64,0.11,1), p.w>0 ? 19.0f : 5.0f};
 }
 fragment float4 traceFragment(Trace i [[stage_in]]) { return i.color; }
 """

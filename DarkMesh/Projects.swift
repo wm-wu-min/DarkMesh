@@ -1,14 +1,20 @@
 import ARKit
 
 private struct Mapping: Codable {
-    let archive: Data
-    let columns: [SIMD4<Float>]
-    init(_ map: ARWorldMap,_ transform: simd_float4x4) throws {
-        archive = try NSKeyedArchiver.archivedData(withRootObject:map,requiringSecureCoding:true)
-        columns = (0...3).map { transform[$0] }
+    var archive: Data?
+    var columns: [SIMD4<Float>] = []
+    var detailed: Bool?
+    var front: Bool?
+    init(map: ARWorldMap?, transform: simd_float4x4?, detailed: Bool, front: Bool) {
+        self.detailed = detailed
+        self.front = front
+        if let map, let transform {
+            archive = try? NSKeyedArchiver.archivedData(withRootObject:map,requiringSecureCoding:true)
+            columns = (0...3).map { transform[$0] }
+        }
     }
     func decode() throws -> (ARWorldMap,simd_float4x4)? {
-        guard columns.count == 4, columns.allSatisfy({ simd_length($0).isFinite }),
+        guard let archive, columns.count == 4, columns.allSatisfy({ simd_length($0).isFinite }),
               let map = try NSKeyedUnarchiver.unarchivedObject(ofClass:ARWorldMap.self,from:archive) else { return nil }
         return (map,simd_float4x4(columns:(columns[0],columns[1],columns[2],columns[3])))
     }
@@ -40,23 +46,23 @@ extension Engine {
                 } catch { finishIO(error.localizedDescription) }
             }
         case let .save(name):
-            let transform = tracker.worldFromAR
+            let transform = tracker.worldFromAR.map { spaceFromLocal * $0 }
+            let detail = stats.singleFrame || fusion.detailed
+            let front = o.front
             let save: (ARWorldMap?) -> Void = { [self] map in
                 io.async { [self] in
                     do {
-                        var data: Data?
-                        if let map, let transform {
-                            let encoder = PropertyListEncoder()
-                            encoder.outputFormat = .binary
-                            data = try? encoder.encode(Mapping(map,transform))
-                        }
+                        let metadata = Mapping(map:map, transform:transform,detailed:detail,front:front)
+                        let encoder = PropertyListEncoder()
+                        encoder.outputFormat = .binary
+                        let data = try encoder.encode(metadata)
                         _ = try ProjectStore.save(name:name,geometry:geometry,path:path,world:data)
                         listProjects()
-                        finishIO(data == nil ? "已保存 · 未获得重定位数据" : "已保存 · 包含重定位数据")
+                        finishIO(metadata.archive == nil ? "已保存空间 · 重载后可三点对齐" : "已保存 · 包含重定位数据")
                     } catch { finishIO(error.localizedDescription) }
                 }
             }
-            if !usingDirect, scene.reliable, transform != nil, let frame = session.currentFrame,
+            if !stats.singleFrame, !usingDirect, scene.reliable, transform != nil, let frame = session.currentFrame,
                frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending {
                 session.getCurrentWorldMap { map,_ in save(map) }
             } else { save(nil) }
@@ -64,12 +70,15 @@ extension Engine {
             io.async { [self] in
                 do {
                     let stored = try ProjectStore.load(url)
-                    let mapping = stored.world.flatMap { try? PropertyListDecoder().decode(Mapping.self,from:$0).decode() }
+                    let metadata = stored.world.flatMap { try? PropertyListDecoder().decode(Mapping.self,from:$0) }
+                    let mapping = try? metadata?.decode()
                     worker.async { [self] in
                         stats.busy = false
                         guard generation == version else { notice("坐标系已变更，取消加载"); return }
-                        scene.options.source = .automatic
+                        if mapping != nil { scene.options.source = .automatic }
+                        else if metadata?.front == true { scene.options.source = .trueDepth }
                         resetWorld()
+                        if metadata?.detailed != false { scans.retainFineDetail() }
                         var g = stored.geometry
                         let time = seconds(CACurrentMediaTime())-4
                         for i in g.samples.indices { g.samples[i].time += time }
@@ -84,7 +93,7 @@ extension Engine {
                         let settings = scene.options
                         DispatchQueue.main.async { self.model.options = settings }
                         start()
-                        notice(readOnly ? "仅查看 · 无重定位数据，新建请重置坐标系" : "请回到保存位置，缓慢环顾以重定位")
+                        notice(readOnly ? "空间已加载 · 可自由漫游，三点对齐后续扫" : "请回到保存位置，缓慢环顾以重定位")
                     }
                 } catch { finishIO(error.localizedDescription) }
             }

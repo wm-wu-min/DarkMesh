@@ -220,7 +220,7 @@ struct Interface: View {
 
     var body: some View {
         ZStack {
-            if inMap {
+            if inMap && !s.firstPerson {
                 MapGestures(panning: panning, send: send).ignoresSafeArea()
             } else {
                 Sight(distance: has(.distance) ? s.distance ?? .nan : nil, cross: has(.cross),
@@ -259,6 +259,12 @@ struct Interface: View {
             .padding(.horizontal, 14).padding(.vertical, 6)
         }
         .buttonStyle(.plain).foregroundStyle(.white).tint(phosphor)
+        .fullScreenCover(item: $model.alignment) { input in
+            AlignmentView(input: input) { transform, rms, overlap in
+                send(.acceptAlignment(input.id, transform, rms, overlap))
+            }
+            .onDisappear { send(.cancelAlignment(input.id)) }
+        }
         .sheet(item: $sheet) { panel in
             ControlPanel(model: model, panel: panel)
                 .preferredColorScheme(.dark).tint(phosphor)
@@ -297,7 +303,13 @@ struct Interface: View {
                         ForEach(Style.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                     Toggle("显示历史空间", isOn: $model.options.history)
-                    if scanning {
+                    if !s.singleFrame && (s.space || scanning || inMap) {
+                        Button { send(.align) } label: { Label("三点对齐并补扫", systemImage:"scope") }
+                    }
+                    Toggle("相机实景叠加", isOn: Binding(
+                        get: { o.camera > 0 }, set: { model.options.camera = $0 ? 0.65 : 0 }
+                    ))
+                    if scanning || s.firstPerson && s.space {
                         Toggle("复扫更新旧物体", isOn: $model.options.updateMovedObjects)
                     }
                     if !inMap {
@@ -328,10 +340,14 @@ struct Interface: View {
     private var readings: some View {
         VStack(alignment: .leading, spacing: 4) {
             if s.singleFrame {
-                Text("单帧预览 · 离开地图前请保存").foregroundStyle(amber)
+                Text("单帧预览 · 可加入空间").foregroundStyle(amber)
             } else if o.front {
                 Text(String(format:"前置 TrueDepth · ≤ %.0f cm",o.nearLimit*100)).foregroundStyle(phosphor)
             } else if has(.sensor) { Text(s.sensor) }
+            if (s.space || s.walking) && !s.singleFrame {
+                Text(s.walking ? "自由漫游 · 虚拟视角" : s.needsAlignment ? "空间待对齐" : s.firstPerson ? "相机漫游" : "共享空间")
+                    .foregroundStyle(s.needsAlignment ? amber : phosphor)
+            }
             if !s.reliable && !inMap && !s.path.isEmpty && !has(.travel) { Text("定位不稳 · 路径暂停").foregroundStyle(amber) }
             if has(.count) || has(.fps) {
                 HStack(spacing: 9) {
@@ -382,7 +398,20 @@ struct Interface: View {
                 }.foregroundStyle(amber).padding(9).panel()
             }
         }
-        if o.front && o.mode == .night {
+        if s.singleFrame || (inMap && s.canPromoteMap && !s.walking && !s.firstPerson) {
+            Button { send(.addToSpace) } label: {
+                Label("加入空间", systemImage:"square.stack.3d.up.fill")
+                    .font(.subheadline.bold()).foregroundStyle(.black)
+                    .padding(.horizontal,20).frame(height:44).background(phosphor,in:Capsule())
+            }
+        } else if s.needsAlignment && !s.walking {
+            Button { send(.align) } label: {
+                Label("三点对齐并补扫",systemImage:"scope")
+                    .font(.subheadline.bold()).foregroundStyle(.black)
+                    .padding(.horizontal,18).frame(height:44).background(phosphor,in:Capsule())
+            }
+        }
+        if o.front && o.mode == .night && !s.needsAlignment {
             Button { send(.closeUp) } label: {
                 Label("单帧精扫",systemImage:"camera.metering.center.weighted")
                     .font(.subheadline.bold()).foregroundStyle(.black)
@@ -405,8 +434,11 @@ struct Interface: View {
         } else if !s.notice.isEmpty || scanning {
             Text(!s.notice.isEmpty ? s.notice : o.paused ? "已暂停" : s.scanning ? "采集中" : "轻触扫描 · 长按连续采集")
                 .font(.caption).foregroundStyle(phosphor).shadow(color: .black, radius: 2)
+        } else if inMap && s.firstPerson && s.space {
+            Text(s.scanning ? "正在补扫" : "相机漫游 · 轻触补扫，长按连续采集")
+                .font(.caption).foregroundStyle(phosphor).shadow(color:.black,radius:2)
         } else if inMap && !s.firstPerson {
-            Text(panning ? "拖动平移 · 双指缩放" : "拖动旋转 · 双指缩放")
+            Text(s.walking ? "拖动转向 · 捏合前进后退" : panning ? "拖动平移 · 双指缩放" : "拖动旋转 · 双指缩放")
                 .font(.caption).foregroundStyle(.secondary).shadow(color: .black, radius: 2)
         }
     }
@@ -427,12 +459,25 @@ struct Interface: View {
                     }
                 }
             }
+        } else if inMap && s.firstPerson && s.space {
+            HStack(spacing: 10) {
+                Button { send(.firstPerson) } label: { Glyph(icon:"map",label:"返回全图") }
+                Button { model.options.camera = o.camera > 0 ? 0 : 0.65 } label: {
+                    Glyph(icon:"camera",label:"相机实景叠加",active:o.camera > 0)
+                }
+                Shutter(scanning:s.scanning,send:send)
+                Button { send(.undo) } label: { Glyph(icon:"arrow.uturn.backward",label:"撤销补扫") }
+                Button { send(.align) } label: { Glyph(icon:"scope",label:"重新对齐") }
+            }.panel()
         } else if inMap {
             HStack(spacing: 4) {
                 Button { panning.toggle() } label: {
                     Glyph(icon: panning ? "hand.draw" : "rotate.3d", label: "平移或旋转", active: panning)
                 }
                 Button { send(.top) } label: { Glyph(icon: "square.grid.3x3", label: "俯视") }
+                Button { panning = false; send(.walk) } label: {
+                    Glyph(icon:"figure.walk",label:"自由漫游",active:s.walking)
+                }
                 if !s.singleFrame {
                     Button { send(.firstPerson) } label: { Glyph(icon: "eye", label: "第一人称", active: s.firstPerson) }
                 }
@@ -492,7 +537,11 @@ private struct ControlPanel: View {
             }
         }
         .onAppear { if panel == .projects { model.command(.list) } }
-        .alert("切换传感器会丢弃当前地图与路径", isPresented: $switching) {
+        .alert("切换深度相机", isPresented: $switching) {
+            Button("保留空间并切换") {
+                model.command(.keepSpace(pendingSource))
+                dismiss()
+            }
             Button("切换并重置", role: .destructive) {
                 var options = model.options
                 options.source = pendingSource
@@ -503,7 +552,7 @@ private struct ControlPanel: View {
                 dismiss()
             }
             Button("取消", role: .cancel) {}
-        } message: { Text("请先保存需要保留的项目。") }
+        } message: { Text("保留空间会优先使用主动扫描地图，若为空则使用夜视记忆。切换后需对齐同一区域才能补扫。选择重置会清除未保存数据。") }
         .alert("加载后将替换当前地图与路径", isPresented: Binding(
             get: { opening != nil }, set: { if !$0 { opening = nil } }
         ), presenting: opening) { url in
@@ -514,8 +563,13 @@ private struct ControlPanel: View {
 
     @ViewBuilder private var projects: some View {
         Section {
+            if model.stats.singleFrame {
+                Text("此处保存单帧模型。需要连续建模时，请先回到预览并点「加入空间」。").font(.caption)
+            } else if model.stats.space {
+                Text("共享空间 · \(model.stats.spacePoints) 点").foregroundStyle(phosphor)
+            }
             TextField("项目名称", text: $name)
-            Button { dismiss(); model.command(.save(name)) } label: { Label("保存新副本", systemImage: "square.and.arrow.down") }
+            Button { dismiss(); model.command(.save(name)) } label: { Label("保存空间副本", systemImage: "square.and.arrow.down") }
             Button { dismiss(); model.command(.export) } label: { Label("导出点云、网格与路径", systemImage: "square.and.arrow.up") }
         } header: { Text("当前项目 · \(model.stats.count) 点") }
           footer: { Text("项目保存在本机。导出的几何和路径可能暴露室内布局，请谨慎分享。") }
@@ -623,7 +677,7 @@ private struct ControlPanel: View {
             if !model.options.front { slider("显示距离", $model.options.displayRange, 0.5...8, " m") }
             slider("亮度", $model.options.brightness, 0.2...2)
             slider("发光", $model.options.glow, 0...1)
-            if !model.options.front { slider("摄像头混合", $model.options.camera, 0...1) }
+            slider("摄像头混合", $model.options.camera, 0...1)
         }
         Section("点云") {
             select("颜色", $model.options.pointTint)

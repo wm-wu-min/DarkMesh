@@ -6,6 +6,7 @@ private struct Params {
     var point = SIMD4<Float>.zero, wire = SIMD4<Float>.zero
     var effect = SIMD4<Float>.zero, timing = SIMD4<Float>.zero
     var mode = SIMD4<Float>.zero, crop = SIMD4<Float>.zero
+    var optics = SIMD4<Float>.zero
 }
 
 private struct GPUShape {
@@ -103,15 +104,27 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.sweep = camera * state.scanView
         u.point = SIMD4(o.pointTint.rgb,o.pointSize)
         u.wire = SIMD4(o.wireTint.rgb,o.lineWidth)
-        u.effect = [orbit ? 1000 : o.visibleLimit,o.brightness,o.glow,0]
+        u.effect = [map ? 1000 : o.visibleLimit,o.brightness,o.glow,0]
         u.timing = [engine.seconds(now),o.speed,Float(Sweep.allCases.firstIndex(of:o.sweep) ?? 0),0]
         func bind() {
             encoder.setVertexBytes(&u,length:MemoryLayout<Params>.stride,index:2)
             encoder.setFragmentBytes(&u,length:MemoryLayout<Params>.stride,index:2)
         }
-        if o.mode == .night, current, o.camera > 0, let image = state.image,
+        if (o.mode == .night || (map && !orbit && state.reliable)), current, o.camera > 0, let image = state.image,
            let y = texture(image,0),let c = texture(image,1) {
             u.effect.w = o.camera
+            // Color and geometry must sample the same calibrated ray.
+            if let calibration = state.lens.correction, (2...1024).contains(calibration.table.count) {
+                let c = calibration.center, size = calibration.dimensions
+                u.optics = [c.x,c.y,size.x,size.y]
+                u.timing.w = Float(calibration.table.count)
+                calibration.table.withUnsafeBytes {
+                    encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:3)
+                }
+            } else {
+                var empty: Float = 0
+                encoder.setFragmentBytes(&empty,length:4,index:3)
+            }
             encoder.setRenderPipelineState(film)
             encoder.setFragmentTexture(CVMetalTextureGetTexture(y),index:0)
             encoder.setFragmentTexture(CVMetalTextureGetTexture(c),index:1)

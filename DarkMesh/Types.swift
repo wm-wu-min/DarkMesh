@@ -75,6 +75,8 @@ struct Options: Codable, Equatable {
 }
 struct Stats {
     var singleFrame = false
+    var space = false, needsAlignment = false, walking = false
+    var spacePoints = 0, canPromoteMap = false
     var overlap: Float?
     var guideText = ""
     var ruler = ""
@@ -88,6 +90,8 @@ struct Stats {
     var extent = "", busy = false
 }
 enum Action {
+    case keepSpace(DepthSource), addToSpace, align, cancelAlignment(UUID)
+    case acceptAlignment(UUID, simd_float4x4, Float, Float), walk
     case closeUp, measure, clearMeasure, guide, scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry
     case rotate(CGSize), pan(CGSize), zoom(CGFloat), top, firstPerson, fit
     case list, save(String), load(URL), export
@@ -97,5 +101,13 @@ class Dashboard: ObservableObject {
     @Published var stats = Stats()
     @Published var projects: [URL] = []
     @Published var share: [URL] = []
+    @Published var alignment: AlignmentInput?
     var command: (Action) -> Void = { _ in }
+}
+
+struct AlignmentInput: Identifiable {
+    let id: UUID
+    let reference: [SIMD3<Float>]
+    let measured: [SIMD3<Float>]
+    let orientationAngle: Float
 }

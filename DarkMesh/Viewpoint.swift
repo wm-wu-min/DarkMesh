@@ -16,6 +16,20 @@ struct Orbit {
         transform.columns.3 = SIMD4(center + rotation.act([0,0,distance]), 1)
         return simd_inverse(transform)
     }
+    var eye: SIMD3<Float> { center + rotation.act([0,0,distance]) }
+    mutating func turn(_ delta: CGSize, walking: Bool) {
+        let previous = eye
+        yaw -= Float(delta.width)*0.007
+        pitch = max(-1.57,min(1.57,pitch-Float(delta.height)*0.007))
+        if walking { center = previous - rotation.act([0,0,distance]) }
+    }
+    mutating func zoom(_ factor: Float, walking: Bool) {
+        guard factor.isFinite, factor > 0 else { return }
+        if walking {
+            let step = max(-0.4,min(0.4,log(factor))) * min(3,distance)
+            center += rotation.act([0,0,-step])
+        } else { distance = min(500,max(0.07,distance/factor)) }
+    }
     mutating func fit(_ geometry: Geometry, path: [SIMD3<Float>]) -> String {
         var low = SIMD3<Float>(repeating: .infinity), high = -low
         for p in geometry.samples {

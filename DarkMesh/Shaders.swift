@@ -5,7 +5,7 @@ using namespace metal;
 struct Sample { float3 position; float time; };
 struct Params {
     float4x4 vp, sweep;
-    float4 point, wire, effect, timing, mode, crop;
+    float4 point, wire, effect, timing, mode, crop, optics;
 };
 struct Pixel {
     float4 position [[position]];
@@ -84,10 +84,21 @@ vertex Film filmVertex(uint id [[vertex_id]],constant Params& u [[buffer(2)]]) {
     return {float4(p,1,1), xy*float2(0.5,-0.5)+0.5};
 }
 fragment float4 filmFragment(Film i [[stage_in]],constant Params& u [[buffer(2)]],
-                texture2d<float> yTex [[texture(0)]], texture2d<float> cTex [[texture(1)]]) {
+                texture2d<float> yTex [[texture(0)]], texture2d<float> cTex [[texture(1)]],
+                constant float* radial [[buffer(3)]]) {
     constexpr sampler linearFilter(filter::linear, address::clamp_to_edge);
-    float y = yTex.sample(linearFilter,i.uv).r;
-    float2 c = cTex.sample(linearFilter,i.uv).rg-0.5;
+    float2 uv = i.uv;
+    if (u.timing.w > 1) {
+        float2 center = u.optics.xy, dims = u.optics.zw;
+        float2 p = uv*dims-center;
+        float r = saturate(length(p)/length(max(center,dims-center))) * (u.timing.w-1);
+        uint j = min(uint(r),uint(u.timing.w)-2);
+        float scale = 1 + mix(radial[j],radial[j+1],r-float(j));
+        uv = (center+p*scale)/dims;
+        if (any(uv < 0) || any(uv > 1)) return float4(0,0,0,1);
+    }
+    float y = yTex.sample(linearFilter,uv).r;
+    float2 c = cTex.sample(linearFilter,uv).rg-0.5;
     return float4((y+float3(1.402*c.y,-0.344*c.x-0.714*c.y,1.772*c.x))*u.effect.w,1);
 }
 struct Trace { float4 position [[position]]; float4 color; float size [[point_size]]; };

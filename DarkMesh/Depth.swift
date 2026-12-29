@@ -224,7 +224,7 @@ final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         }
         let v = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData
         let image = v.flatMap { $0.sampleBufferWasDropped ? nil : CMSampleBufferGetImageBuffer($0.sampleBuffer) }
-        receive?(metric.depthDataMap,lens,d.timestamp.seconds,front ? nil : image)
+        receive?(metric.depthDataMap,lens,d.timestamp.seconds,image)
     }
     enum CaptureIssue: LocalizedError {
         case noDevice, noTrueDepth, failed

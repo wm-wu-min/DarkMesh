@@ -23,7 +23,22 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var fatalRender = ""
     private var hit: SIMD3<Float>?, lastGrid: DepthGrid?
     private var lastRouteTime: Double = 0, breakPath = false
-    private var manual = false, hold = false, scanTime: Double = 0
+    var manual = false
+    private var hold = false, scanTime: Double = 0
+    var spaceFromLocal = matrix_identity_float4x4
+    private var localPose = matrix_identity_float4x4
+    private var localReliable = false
+    private var trackingEpoch = 0
+    private var proposal: FrozenView?
+    private var detail: FrozenView?
+    private var spaceActive: Bool { stats.space }
+    private struct FrozenView {
+        let id = UUID()
+        let grid: DepthGrid
+        let pose: simd_float4x4?
+        let epoch: Int
+        let range: Float
+    }
     private var guide = ReturnGuide()
     private var lastOverlap: Double = 0
     private var routeAnchors: [ARAnchor] = []
@@ -74,6 +89,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         worker.async { self.fatalRender = message; self.publish(force:true) }
     }
     func publish(force: Bool = false) {
+        stats.needsAlignment = readOnly
+        stats.spacePoints = scans.count
+        stats.canPromoteMap = !spaceActive && fusion.count > 0 && (manual || scans.count == 0)
         var snapshot = scene
         if stats.singleFrame {
             snapshot.path = []
@@ -130,22 +148,35 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func invalidate(_ label: String) {
+        localReliable = false; trackingEpoch += 1
         stats.tracking = label; stats.reliable = false; stats.quality = 0
         stats.guideBearing = nil
         stats.overlap = nil
         if guide.status != .idle { stats.guideText = "返程暂停 · 等待定位" }
         stats.distance = nil; scene.reliable = false; scene.image = nil
+        scene.firstPerson = false
         scene.live = Geometry(); scene.sequence += 1
         lastGrid = nil; nearDepth = nil; hit = nil; breakPath = true
         finishScan()
     }
 
     func stop() {
+        let lostLocalReference = usingDirect && tracker.worldFromAR == nil
         running = false
         session.pause()
         direct?.session.stopRunning()
         direct = nil
         tracker.stop()
+        if lostLocalReference {
+            tracker.reset()
+            if scans.count > 0 || passive.count > 0 {
+                if scans.count == 0 { swap(&scans,&passive) }
+                readOnly = true
+                stats.space = true
+                manual = true
+                if !stats.singleFrame { refresh() }
+            }
+        }
         invalidate("已暂停")
         publish(force:true)
     }
@@ -240,8 +271,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if case .normal = camera.trackingState { pose = camera.transform }
         receive(depth.depthMap,depth.confidenceMap,Lens(camera.intrinsics,camera.imageResolution),
                 frame.timestamp,frame.capturedImage,pose)
-        if let pose, scene.reliable, o.record, let alignment = tracker.worldFromAR,
+        if let pose, scene.reliable, o.record, let original = tracker.worldFromAR,
            !scene.path.isEmpty, frame.timestamp-lastCorrection > 1 {
+            let alignment = spaceFromLocal * original
             lastCorrection = frame.timestamp
             let index = scene.path.count-1
             if index > (correction.controls.last?.index ?? -16)+12 {
@@ -281,9 +313,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front)
         scene.lens = lens
         scene.timestamp = now
-        scene.pose = result.pose
-        scene.reliable = result.reliable && !readOnly
-        scene.image = o.camera > 0 && o.mode == .night ? image : nil
+        if localReliable && !result.reliable { trackingEpoch += 1 }
+        localReliable = result.reliable
+        localPose = result.pose
+        scene.pose = readOnly ? localPose : spaceFromLocal * localPose
+        scene.reliable = localReliable && !readOnly
+        if scene.firstPerson && !scene.reliable { scene.firstPerson = false; finishScan() }
+        scene.image = o.camera > 0 && (o.mode == .night || (o.mode == .map && scene.firstPerson)) ? image : nil
         if !o.directDepth && usingDirect {
             stats.warning = "已直连 LiDAR · 点此恢复 ARKit"
         } else if o.directDepth && result.label == "等待重定位" {
@@ -291,7 +327,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             if now > noticeEnd { notice("直连被中断 · 保存后请重建坐标系") }
         } else { stats.warning = "" }
         stats.reliable = scene.reliable
-        stats.tracking = readOnly ? "历史地图 · 只读" : result.label
+        stats.tracking = readOnly ? "待对齐 · 暂停写图" : result.label
         stats.quality = readOnly ? 0 : result.quality
         stats.distance = center.map { simd_length($0) }
         hit = center.map { (scene.pose * SIMD4($0,1)).xyz }
@@ -305,7 +341,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let angle = atan2(scene.pose[0].y,scene.pose[1].y)*180 / Float.pi
         let bias: Float = orientation == .portrait ? 90 : orientation == .landscapeLeft ? 180 : 0
         stats.roll = (angle + bias + 540).truncatingRemainder(dividingBy:360)-180
-        if !o.front { updatePath(now); updateGuide() }
+        if !o.front && !readOnly && !stats.walking && proposal == nil { updatePath(now); updateGuide() }
         if scene.reliable && o.mode == .scanner && o.hud.contains(.overlap) {
             if now-lastOverlap > 0.4 {
                 stats.overlap = fusion.overlap(grid,pose:scene.pose,range:o.captureLimit)
@@ -317,16 +353,16 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             scene.live.samples = grid.points.map { Sample(position:(scene.pose*SIMD4($0,1)).xyz,time:time) }
             scene.live.indices = grid.triangles
             scene.sequence += 1
-            if scene.reliable && o.memory && now-lastFusion > (hot ? 1.0 : 0.35) {
+            if proposal == nil && !spaceActive && scene.reliable && o.memory && now-lastFusion > (hot ? 1.0 : 0.35) {
                 lastFusion = now
                 passive.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit)
                 refresh()
             }
-            stats.count = validCount
+            stats.count = spaceActive ? scans.count : validCount
         } else if hold && scene.reliable && now-scanTime > max(hot ? 0.35 : 0.1,0.24/Double(o.speed)) {
             capture(grid,now)
         }
-        if o.retention > 0 && now-lastExpiry > 2 && !readOnly && !stats.singleFrame {
+        if proposal == nil && o.retention > 0 && now-lastExpiry > 2 && !readOnly && !stats.singleFrame {
             lastExpiry = now
             let before = fusion.count
             for f in [scans,passive] { f.expire(before:time-o.retention) }
@@ -342,6 +378,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
     func fit() {
         scene.firstPerson = false
+        stats.walking = false
         stats.extent = scene.orbit.fit(scene.memory,path:stats.singleFrame ? [] : scene.path)
         if stats.singleFrame {
             scene.orbit.yaw = 0; scene.orbit.pitch = 0
@@ -413,7 +450,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         readOnly = false
         initialMap = nil
         tracker.reset()
-        stats.singleFrame = false
+        stats.singleFrame = false; stats.space = false; stats.walking = false
+        detail = nil; proposal = nil
+        spaceFromLocal = matrix_identity_float4x4
+        manual = o.mode == .scanner
         scans = Fusion(closeUp:o.front); passive = Fusion(closeUp:o.front)
         scene.marks = []; stats.ruler = ""
         scene.path = []
@@ -426,13 +466,16 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func apply(_ value: Options) {
         let old = o
         scene.options = value
-        if value.paused || value.mode != .scanner { finishScan() }
-        if value.mode != .map { manual = value.mode == .scanner || readOnly }
+        if value.paused || (value.mode != .scanner && !(value.mode == .map && scene.firstPerson)) { finishScan() }
+        if value.mode != .map { manual = value.mode == .scanner || spaceActive || readOnly }
         if old.source != value.source {
             resetWorld(); start()
         }
         if old.mode != value.mode {
             stats.singleFrame = false
+            stats.walking = false
+            detail = nil
+            scene.firstPerson = false
             refresh()
             if value.mode == .map { fit() }
             if value.mode != .night { scene.live = Geometry(); scene.image = nil }
@@ -454,6 +497,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         still.integrate(grid,pose:transform,time:seconds(CACurrentMediaTime()),range:o.nearLimit,policy:.accumulate)
         guard still.count >= 20 else { notice("有效深度不足 · 调整物体与屏幕的距离"); return }
         print("DarkMesh TrueDepth single frame: vertices=\(still.count) faces=\(still.geometry().indices.count/3)")
+        detail = FrozenView(grid:grid,pose:scene.reliable ? scene.pose : nil,epoch:trackingEpoch,range:o.nearLimit)
         stats.singleFrame = true
         scene.memory = still.geometry()
         scene.revision += 1
@@ -473,6 +517,24 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     private func handle(_ action: Action) {
         switch action {
+        case let .keepSpace(source): switchCamera(to:source)
+        case .addToSpace:
+            if stats.singleFrame { promoteDetail() }
+            else if o.mode == .map && stats.canPromoteMap {
+                if !manual { swap(&scans,&passive) }
+                activateSpace()
+                scene.firstPerson = scene.reliable
+                notice("地图已加入空间 · 可漫游或继续扫描")
+            }
+        case .align: beginAlignment()
+        case let .cancelAlignment(id):
+            if proposal?.id == id { proposal = nil }
+        case let .acceptAlignment(id,transform,rms,overlap):
+            acceptAlignment(id,transform,rms,overlap)
+        case .walk:
+            scene.firstPerson = false
+            stats.walking.toggle()
+            if stats.walking { notice("拖动转向 · 捏合前进后退 · 手形平移") }
         case .closeUp: closeUp()
         case .measure:
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.22, let hit,
@@ -496,7 +558,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             updateGuide()
         case .scanStart:
             if !o.history { notice("历史显示已关闭 · 可在图层中开启") }
-            guard !o.paused, o.mode == .scanner, !hold else { return }
+            let inTour = o.mode == .map && scene.firstPerson && spaceActive
+            guard (!o.paused && o.mode == .scanner) || inTour, !hold, proposal == nil else { return }
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let grid = lastGrid else {
                 notice("定位不稳，未写入 · 请缓慢对准有立体细节的区域"); return
             }
@@ -513,7 +576,12 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             scans.undo(); refresh()
         case .clear:
             if stats.singleFrame { notice("返回夜视即可退出单帧预览"); return }
-            finishScan(); fusion.clear(); refresh()
+            finishScan(); fusion.clear()
+            if readOnly && stats.space {
+                // The old frame and tracking reference no longer exist.
+                resetWorld(); start()
+            }
+            refresh()
         case .erase:
             guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let hit else { notice("准星处无可靠测量"); return }
             fusion.erase(center:hit,radius:0.5); refresh()
@@ -531,18 +599,19 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             } else { stop(); start() }
         case let .rotate(d):
             scene.firstPerson = false
-            scene.orbit.yaw -= Float(d.width)*0.007
-            scene.orbit.pitch = max(-1.57,min(1.57,scene.orbit.pitch-Float(d.height)*0.007))
+            scene.orbit.turn(d, walking:stats.walking)
         case let .pan(d):
             scene.firstPerson = false
             scene.orbit.center += scene.orbit.rotation.act([-Float(d.width),Float(d.height),0]) * (scene.orbit.distance*0.0018)
         case let .zoom(f):
             scene.firstPerson = false
-            scene.orbit.distance = min(500,max(0.12,scene.orbit.distance/Float(f)))
-        case .top: scene.firstPerson = false; scene.orbit.pitch = -.pi/2; scene.orbit.yaw = 0
+            scene.orbit.zoom(Float(f), walking:stats.walking)
+        case .top: stats.walking = false; scene.firstPerson = false; scene.orbit.pitch = -.pi/2; scene.orbit.yaw = 0
         case .fit: fit()
         case .firstPerson:
             if stats.singleFrame || !scene.reliable { notice("需要可靠定位才能使用第一人称"); return }
+            finishScan()
+            stats.walking = false
             scene.firstPerson.toggle()
         default: project(action)
         }
@@ -552,6 +621,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
 extension Engine {
     func restoreProject(_ geometry: Geometry, path: [SIMD3<Float>]) {
+        stats.space = true
         manual = true
         scans.restore(geometry)
         scene.path = path
@@ -565,5 +635,159 @@ extension Engine {
             let d = simd_distance($1.0,$1.1)
             return $0 + (d.isFinite ? d : 0)
         }
+    }
+}
+
+extension Engine {
+    private var deviceAngle: Float {
+        orientation == .portrait ? -.pi/2 : orientation == .landscapeLeft ? .pi : 0
+    }
+
+    private func updateInterface() {
+        let value = scene.options
+        DispatchQueue.main.async { [model] in model.options = value }
+    }
+
+    private func activateSpace() {
+        manual = true
+        stats.space = true
+        stats.singleFrame = false
+        stats.walking = false
+        detail = nil
+        scene.options.history = true
+        scene.options.mode = .map
+        scene.options.paused = false
+        refresh()
+        fit()
+        updateInterface()
+    }
+
+    private func promoteDetail() {
+        guard let view = detail, stats.singleFrame else { return }
+        if let pose = view.pose, !readOnly {
+            scans.retainFineDetail()
+            scans.beginScan()
+            scans.integrate(view.grid,pose:pose,time:seconds(CACurrentMediaTime()),range:view.range,policy:.accumulate)
+            scans.endScan()
+            if view.epoch != trackingEpoch && o.directDepth {
+                readOnly = true
+                scene.reliable = false
+            }
+        } else if scans.count == 0 {
+            // An untracked still can establish an isolated reference only.
+            // Never infer its relationship to an existing room or path.
+            if !scene.path.isEmpty {
+                notice("缺少可用位姿 · 请保存单帧后通过三点对齐续扫")
+                return
+            }
+            scans.retainFineDetail()
+            scans.restore(scene.memory)
+            readOnly = true
+            scene.reliable = false
+        } else {
+            notice("定位不稳 · 保留现有地图，请重新对齐后再补扫")
+            return
+        }
+        activateSpace()
+        if scene.reliable { scene.firstPerson = true }
+        notice(readOnly ? "已建立独立空间 · 对齐后可续扫" : "精扫已加入空间 · 可漫游或继续扫描")
+    }
+
+    private func switchCamera(to source: DepthSource) {
+        guard source != o.source else { return }
+        if stats.singleFrame {
+            promoteDetail()
+            guard !stats.singleFrame else { return }
+        }
+        // Carry the displayed layer over. The other layer stays separate.
+        // Prefer an existing active scan over replacing it with night memory.
+        if scans.count == 0 && passive.count > 0 { swap(&scans,&passive) }
+        if scans.count == 0 && !scene.path.isEmpty {
+            notice("只有路径，缺少对齐用的点云 · 请先扫描或保存后重置")
+            return
+        }
+        let hasSpace = scans.count > 0
+        if !hasSpace {
+            scene.options.source = source
+            scene.options.mode = .night
+            resetWorld()
+            updateInterface()
+            start()
+            return
+        }
+        generation += 1
+        stop()
+        session.delegate = nil
+        session = ARSession()
+        initialMap = nil
+        tracker.reset()
+        routeAnchors.removeAll()
+        correction = RouteCorrection()
+        lastCorrection = 0
+        proposal = nil; detail = nil
+        guide = ReturnGuide()
+        stats.guideBearing = nil; stats.guideText = ""
+        stats.ruler = ""; scene.marks = []
+        spaceFromLocal = matrix_identity_float4x4
+        scene.options.source = source
+        scene.options.mode = .night
+        scene.options.history = true
+        scene.options.paused = false
+        scene.options.style = .points
+        stats.space = true; stats.walking = false
+        manual = true
+        if o.front { scans.retainFineDetail() }
+        readOnly = true
+        scene.firstPerson = false
+        refresh()
+        updateInterface()
+        start()
+        notice("已保留空间 · 对准同一区域后点三点对齐")
+    }
+
+    private func beginAlignment() {
+        guard !stats.singleFrame, fusion.count >= 24,
+              CACurrentMediaTime()-scene.timestamp < 0.35, let grid = lastGrid else {
+            notice("需要历史地图和当前有效深度帧"); return
+        }
+        let visible = grid.points.filter { $0.z < 0 && -$0.z <= o.captureLimit }
+        guard visible.count >= 24 else { notice("请靠近已扫描区域"); return }
+        finishScan()
+        let frozen = FrozenView(grid:grid,pose:localReliable ? localPose : nil,epoch:trackingEpoch,range:o.captureLimit)
+        proposal = frozen
+        let input = AlignmentInput(id:frozen.id,reference:fusion.geometry().samples.map(\.position),
+                                   measured:visible,orientationAngle:deviceAngle)
+        DispatchQueue.main.async { [model] in model.alignment = input }
+    }
+
+    private func acceptAlignment(_ id: UUID,_ transform: simd_float4x4,_ rms: Float,_ overlap: Float) {
+        guard let frozen = proposal, frozen.id == id else { notice("场景已切换 · 请重新对齐"); return }
+        proposal = nil
+        guard rms.isFinite, overlap.isFinite, simd_length(transform[3]).isFinite else { return }
+        if !manual { swap(&scans,&passive) }
+        if o.front { scans.retainFineDetail() }
+        scans.beginScan()
+        scans.integrate(frozen.grid,pose:transform,time:seconds(CACurrentMediaTime()),range:frozen.range,policy:.accumulate)
+        scans.endScan()
+        // Bind the *frozen* local pose, not the pose at confirmation time.
+        // After any tracking gap the matched frame is still valid by itself.
+        readOnly = true
+        scene.reliable = false
+        if let frozenPose = frozen.pose, frozen.epoch == trackingEpoch, localReliable,
+           CACurrentMediaTime()-scene.timestamp < 0.35 {
+            spaceFromLocal = transform * simd_inverse(frozenPose)
+            scene.pose = spaceFromLocal * localPose
+            scene.reliable = true
+            readOnly = false
+        }
+        breakPath = true
+        for anchor in routeAnchors { session.remove(anchor:anchor) }
+        routeAnchors.removeAll()
+        correction = RouteCorrection()
+        scene.marks = []; stats.ruler = ""
+        activateSpace()
+        scene.firstPerson = scene.reliable
+        notice(readOnly ? "已加入对齐帧 · 跟踪中断，实时续扫需再次对齐" :
+            String(format:"已对齐 · 误差 %.1f cm · 重合 %.0f%%",rms*100,overlap*100))
     }
 }

@@ -5,8 +5,15 @@ import simd
 final class Fusion {
     static let pointLimit = 240_000
     static let indexLimit = pointLimit * 9
-    private let voxel: Float
+    private var voxel: Float
     init(closeUp: Bool = false) { voxel = closeUp ? 0.003 : 0.025 }
+
+    var detailed: Bool { voxel < 0.01 }
+    func retainFineDetail() {
+        guard !detailed else { return }
+        voxel = 0.003
+        reindex()
+    }
 
     private var mesh = Geometry()
     private var lookup = [UInt64: UInt32]()

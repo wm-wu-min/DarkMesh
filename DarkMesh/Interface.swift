@@ -188,7 +188,7 @@ private struct Shutter: View {
 }
 
 private enum Panel: String, Identifiable {
-    case settings = "设备设置", projects = "扫描项目"
+    case settings = "设备设置", projects = "扫描项目", layers = "图层及空间管理"
     var id: String { rawValue }
 }
 
@@ -205,7 +205,13 @@ private enum Confirm: String, Identifiable {
     }
 }
 
+private enum LayerTask {
+    case run(Action)
+    case ask(Confirm)
+}
+
 struct Interface: View {
+    @State private var pendingLayerTask: LayerTask?
     @ObservedObject var model: Dashboard
     @State private var sheet: Panel?
     @State private var confirm: Confirm?
@@ -265,9 +271,13 @@ struct Interface: View {
             }
             .onDisappear { send(.cancelAlignment(input.id)) }
         }
-        .sheet(item: $sheet) { panel in
-            ControlPanel(model: model, panel: panel)
-                .preferredColorScheme(.dark).tint(phosphor)
+        .sheet(item: $sheet, onDismiss: finishPanel) { panel in
+            ControlPanel(model: model, panel: panel) { task in
+                pendingLayerTask = task
+                sheet = nil
+            }
+            .preferredColorScheme(.dark).tint(phosphor)
+            .presentationContentInteraction(.scrolls)
         }
         .sheet(isPresented: Binding(get: { !model.share.isEmpty && sheet == nil }, set: {
             if !$0 { model.share = [] }
@@ -277,6 +287,16 @@ struct Interface: View {
         ), titleVisibility: .visible, presenting: confirm) { item in
             Button(item.rawValue, role: .destructive) { send(item.action) }
             Button("取消", role: .cancel) {}
+        }
+    }
+
+    // Wait for the sheet to close before presenting a confirmation or alignment.
+    private func finishPanel() {
+        guard let task = pendingLayerTask else { return }
+        pendingLayerTask = nil
+        switch task {
+        case .run(let action): send(action)
+        case .ask(let item): confirm = item
         }
     }
 
@@ -298,36 +318,9 @@ struct Interface: View {
             }.lineLimit(1).minimumScaleFactor(0.72).shadow(color: .black, radius: 2)
             Spacer(minLength: 0)
             HStack(spacing: 0) {
-                Menu {
-                    Picker("显示方式", selection: $model.options.style) {
-                        ForEach(Style.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    Toggle("显示历史空间", isOn: $model.options.history)
-                    if !s.singleFrame && (s.space || scanning || inMap) {
-                        Button { send(.align) } label: { Label("三点对齐并补扫", systemImage:"scope") }
-                    }
-                    Toggle("相机实景叠加", isOn: Binding(
-                        get: { o.camera > 0 }, set: { model.options.camera = $0 ? 0.65 : 0 }
-                    ))
-                    if scanning || s.firstPerson && s.space {
-                        Toggle("复扫更新旧物体", isOn: $model.options.updateMovedObjects)
-                    }
-                    if !inMap {
-                        Button { send(.measure) } label: { Label("两点测量 · 标记准星",systemImage:"ruler") }
-                    }
-                    if !s.ruler.isEmpty { Button("清除测量") { send(.clearMeasure) } }
-                    if !o.front {
-                        Button { send(.guide) } label: {
-                            Label(s.guideText.isEmpty ? "沿轨迹返程" : "结束返程", systemImage: "arrow.uturn.backward.circle")
-                        }
-                    }
-                    Section("空间管理") {
-                        if !inMap { Button(Confirm.erase.rawValue) { confirm = .erase } }
-                        Button(Confirm.resetPath.rawValue) { confirm = .resetPath }
-                        if !s.singleFrame { Button(Confirm.clear.rawValue, role: .destructive) { confirm = .clear } }
-                        Button(Confirm.resetAll.rawValue, role: .destructive) { confirm = .resetAll }
-                    }
-                } label: { Glyph(icon: "square.3.layers.3d", label: "图层及空间管理") }
+                Button { sheet = .layers } label: {
+                    Glyph(icon: "square.3.layers.3d", label: Panel.layers.rawValue)
+                }.accessibilityIdentifier("openLayers")
                 Button { model.options.showPath.toggle() } label: {
                     Glyph(icon: "point.topleft.down.to.point.bottomright.curvepath", label: "轨迹", active: o.showPath)
                 }
@@ -517,6 +510,7 @@ struct Interface: View {
 private struct ControlPanel: View {
     @ObservedObject var model: Dashboard
     let panel: Panel
+    let selectLayer: (LayerTask) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var switching = false
@@ -527,6 +521,7 @@ private struct ControlPanel: View {
         NavigationStack {
             Form {
                 switch panel {
+                case .layers: layers
                 case .settings: settings
                 case .projects: projects
                 }
@@ -559,6 +554,48 @@ private struct ControlPanel: View {
             Button("加载", role: .destructive) { dismiss(); model.command(.load(url)) }
             Button("取消", role: .cancel) {}
         } message: { url in Text(url.deletingPathExtension().lastPathComponent) }
+    }
+
+    @ViewBuilder private var layers: some View {
+        let options = model.options
+        let stats = model.stats
+        let inMap = options.mode == .map
+        let scanning = options.mode == .scanner
+        Section("显示方式") {
+            Picker("显示方式", selection: $model.options.style) {
+                ForEach(Style.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Toggle("显示历史空间", isOn: $model.options.history)
+            Toggle("相机实景叠加", isOn: Binding(
+                get: { model.options.camera > 0 }, set: { model.options.camera = $0 ? 0.65 : 0 }
+            ))
+            if scanning || (stats.firstPerson && stats.space) {
+                Toggle("复扫更新旧物体", isOn: $model.options.updateMovedObjects)
+            }
+        }
+        Section("扫描与测量") {
+            if !stats.singleFrame && (stats.space || scanning || inMap) {
+                Button { selectLayer(.run(.align)) } label: { Label("三点对齐并补扫", systemImage: "scope") }
+            }
+            if !inMap {
+                Button { selectLayer(.run(.measure)) } label: { Label("两点测量 · 标记准星", systemImage: "ruler") }
+            }
+            if !stats.ruler.isEmpty { Button("清除测量") { selectLayer(.run(.clearMeasure)) } }
+            if !options.front {
+                Button { selectLayer(.run(.guide)) } label: {
+                    Label(stats.guideText.isEmpty ? "沿轨迹返程" : "结束返程", systemImage: "arrow.uturn.backward.circle")
+                }
+            }
+        }
+        Section("空间管理") {
+            if !inMap { Button(Confirm.erase.rawValue) { selectLayer(.ask(.erase)) } }
+            Button(Confirm.resetPath.rawValue) { selectLayer(.ask(.resetPath)) }
+            if !stats.singleFrame {
+                Button(Confirm.clear.rawValue, role: .destructive) { selectLayer(.ask(.clear)) }
+            }
+            Button(Confirm.resetAll.rawValue, role: .destructive) { selectLayer(.ask(.resetAll)) }
+                .accessibilityIdentifier("resetSpace")
+        }
     }
 
     @ViewBuilder private var projects: some View {

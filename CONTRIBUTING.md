@@ -26,3 +26,9 @@ Pull Request 请聚焦一个问题，简述行为变化、测试环境、测试�
 ## English
 
 Branch from main and keep changes focused. Put synthetic inputs in Tests/ only. Include reproducible tests for algorithm changes. Run the checks above and state which hardware checks you could not perform. Report lighting, movement, tracking status and capture mode without publishing private room scans, account identifiers or device logs. Contributions are submitted under the project's MIT license.
+
+## 可选持续集成 / Optional CI
+
+[macOS 检查模板](docs/ios-checks.yml) 用于运行 CPU 测试和未签名设备构建。模板默认不运行。仓库维护者可在启用 Actions 后，用拥有工作流写入权限的账号将它复制到 `.github/workflows/ios.yml` 并提交。模板仅读取仓库内容，无需签名证书。Metal 和 LiDAR 验收仍需本地硬件。
+
+The [macOS CI template](docs/ios-checks.yml) runs CPU checks and an unsigned iPhone build. It is inactive by default. Maintainers with workflow permissions can copy it to `.github/workflows/ios.yml` to enable it. Metal and LiDAR checks still require local hardware.

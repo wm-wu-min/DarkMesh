@@ -206,6 +206,7 @@ private enum Confirm: String, Identifiable {
 }
 
 private enum LayerTask {
+    case tune
     case run(Action)
     case ask(Confirm)
 }
@@ -216,7 +217,7 @@ struct Interface: View {
     @State private var sheet: Panel?
     @State private var confirm: Confirm?
     @State private var panning = false
-    @State private var nightStyle: Style = .wire
+    @State private var tuning = false
     private var o: Options { model.options }
     private var s: Stats { model.stats }
     private var inMap: Bool { o.mode == .map }
@@ -250,6 +251,9 @@ struct Interface: View {
                 }
                 VStack(spacing: 7) {
                     Spacer(minLength: 0)
+                    if tuning {
+                        LiveControls(options:$model.options) { tuning = false }
+                    } else {
                     feedback
                     if compact {
                         HStack(spacing: 12) {
@@ -259,6 +263,7 @@ struct Interface: View {
                     } else {
                         if o.mode != .night { actionBar }
                         modes
+                    }
                     }
                 }.frame(maxWidth: .infinity)
             }
@@ -295,6 +300,7 @@ struct Interface: View {
         guard let task = pendingLayerTask else { return }
         pendingLayerTask = nil
         switch task {
+        case .tune: tuning = true
         case .run(let action): send(action)
         case .ask(let item): confirm = item
         }
@@ -347,6 +353,9 @@ struct Interface: View {
                     if has(.count) { Text("\(s.count) PTS") }
                     if has(.fps) { Text("\(s.fps) FPS") }
                 }
+            }
+            if o.mode == .night && has(.mode) {
+                Text(o.tuning.source.rawValue).foregroundStyle(phosphor)
             }
             if scanning && has(.mode) {
                 Text(o.updateMovedObjects ? "复扫更新" : "保留历史").foregroundStyle(phosphor)
@@ -424,6 +433,8 @@ struct Interface: View {
                 HStack { Text(s.warning); Image(systemName: denied ? "gearshape" : "arrow.clockwise") }
                     .font(.caption).foregroundStyle(amber).padding(10).panel()
             }
+        } else if o.mode == .night && o.tuning.source == .model && !s.reliable {
+            Text("仅模型 · 定位不稳，暂停更新").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if !s.notice.isEmpty || scanning {
             Text(!s.notice.isEmpty ? s.notice : o.paused ? "已暂停" : s.scanning ? "采集中" : "轻触扫描 · 长按连续采集")
                 .font(.caption).foregroundStyle(phosphor).shadow(color: .black, radius: 2)
@@ -481,10 +492,7 @@ struct Interface: View {
 
     private func choose(_ mode: Mode) {
         guard mode != o.mode else { return }
-        if o.mode == .night { nightStyle = o.style }
-        if mode == .scanner { model.options.style = .points }
-        if mode == .night { model.options.style = nightStyle }
-        model.options.mode = mode
+        model.options.choose(mode)
         panning = false
     }
 
@@ -562,13 +570,26 @@ private struct ControlPanel: View {
         let inMap = options.mode == .map
         let scanning = options.mode == .scanner
         Section("显示方式") {
-            Picker("显示方式", selection: $model.options.style) {
+            Picker("显示方式", selection: $model.options.chosenStyle) {
                 ForEach(Style.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
-            Toggle("显示历史空间", isOn: $model.options.history)
+            if options.mode == .night {
+                SourcePicker(options:$model.options)
+                PalettePicker(options:$model.options)
+                Button { model.options.spectrumPreset() } label: {
+                    Label("光谱线框 · 低亮实景",systemImage:"rainbow")
+                }.accessibilityIdentifier("spectrumPreset")
+            } else if scanning {
+                Toggle("显示已扫描模型", isOn:$model.options.history)
+                Toggle("手机实时取景", isOn:$model.options.tuning.scannerPreview)
+            }
+            Button { selectLayer(.tune) } label: { Label("边看边调", systemImage:"slider.horizontal.2.square") }
+            NavigationLink("高级调节") { VisionSettings(model:model) }
+            if options.mode == .night || stats.firstPerson {
             Toggle("相机实景叠加", isOn: Binding(
                 get: { model.options.camera > 0 }, set: { model.options.camera = $0 ? 0.65 : 0 }
             ))
+            }
             if scanning || (stats.firstPerson && stats.space) {
                 Toggle("复扫更新旧物体", isOn: $model.options.updateMovedObjects)
             }
@@ -662,6 +683,7 @@ private struct ControlPanel: View {
 
     @ViewBuilder private var settings: some View {
         Section {
+            NavigationLink("高级调节") { VisionSettings(model:model) }
             NavigationLink("抬头显示") { hud }
             select("性能偏好", $model.options.quality)
             Picker("深度相机", selection: Binding(
@@ -681,8 +703,11 @@ private struct ControlPanel: View {
         }
         WatchNetworkSettings()
         Section("空间与路径") {
-            Toggle("空间记忆", isOn: $model.options.memory)
-            Toggle("显示历史空间", isOn: $model.options.history)
+            if model.options.tuning.source == .model {
+                Label("仅模型模式持续更新空间",systemImage:"arrow.triangle.2.circlepath")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else { Toggle("空间记忆", isOn: $model.options.memory) }
+            Toggle("扫描显示已采集模型", isOn: $model.options.history)
             Picker("记忆保留", selection: $model.options.retention) {
                 Text("不定时清除").tag(Float(0))
                 Text("30 秒").tag(Float(30))
@@ -714,21 +739,29 @@ private struct ControlPanel: View {
             if !model.options.front { slider("扫描范围", $model.options.scanRange, 0.5...8, " m") }
         }
         Section("显示") {
-            select("渲染方式", $model.options.style)
+            SourcePicker(options:$model.options)
+            PalettePicker(options:$model.options)
+            select("渲染方式", $model.options.chosenStyle)
             if !model.options.front { slider("显示距离", $model.options.displayRange, 0.5...8, " m") }
             slider("亮度", $model.options.brightness, 0.2...2)
             slider("发光", $model.options.glow, 0...1)
             slider("摄像头混合", $model.options.camera, 0...1)
         }
         Section("点云") {
-            select("颜色", $model.options.pointTint)
+            select("自选颜色", $model.options.pointTint)
+                .onChange(of:model.options.pointTint) { _,_ in
+                    if model.options.mode == .night { model.options.tuning.palette = .custom }
+                }
             slider("大小", $model.options.pointSize, 1...10)
             slider("密度", $model.options.density, 0.2...1)
         }
         Section("网格") {
-            select("线框颜色", $model.options.wireTint)
+            select("自选线框颜色", $model.options.wireTint)
+                .onChange(of:model.options.wireTint) { _,_ in
+                    if model.options.mode == .night { model.options.tuning.palette = .custom }
+                }
             slider("线条粗细", $model.options.lineWidth, 0.5...3)
-            slider("复杂度", $model.options.complexity, 0.2...1)
+            slider("采样细节", $model.options.complexity, 0.2...1)
         }
     }
 }

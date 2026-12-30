@@ -1,6 +1,36 @@
 import XCTest
 
 final class LayerPanelTests: XCTestCase {
+    func testNightTuning() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let layers = app.buttons["openLayers"]
+        XCTAssertTrue(layers.waitForExistence(timeout:10))
+        layers.tap()
+        let preset = app.buttons["spectrumPreset"]
+        XCTAssertTrue(preset.waitForExistence(timeout:5))
+        preset.tap()
+        app.buttons["边看边调"].tap()
+        XCTAssertTrue(app.buttons["完成调节"].waitForExistence(timeout:5))
+        for name in ["仅模型","仅实时","实时＋模型"] {
+            let button = app.buttons[name]
+            button.tap()
+            XCTAssertTrue(button.isSelected)
+        }
+        app.buttons["近端红色"].tap()
+        let slider = app.sliders["近端红色"]
+        XCTAssertTrue(slider.waitForExistence(timeout:4))
+        slider.adjust(toNormalizedSliderPosition:0.45)
+        app.buttons["完成调节"].tap()
+        layers.tap()
+        app.buttons["高级调节"].tap()
+        let form = app.collectionViews.firstMatch
+        let steps = app.switches["阶面衔接"]
+        for _ in 0..<5 where !steps.isHittable { form.swipeUp() }
+        XCTAssertTrue(steps.isHittable)
+    }
+
     func testMapLayerActions() {
         let app = XCUIApplication()
         app.launch()

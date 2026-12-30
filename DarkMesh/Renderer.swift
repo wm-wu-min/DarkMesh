@@ -1,14 +1,6 @@
 import MetalKit
 import SwiftUI
 
-private struct Params {
-    var vp = matrix_identity_float4x4, sweep = matrix_identity_float4x4
-    var point = SIMD4<Float>.zero, wire = SIMD4<Float>.zero
-    var effect = SIMD4<Float>.zero, timing = SIMD4<Float>.zero
-    var mode = SIMD4<Float>.zero, crop = SIMD4<Float>.zero
-    var optics = SIMD4<Float>.zero
-}
-
 private struct GPUShape {
     var vertices: MTLBuffer?, faces: MTLBuffer?
     var count = 0, elements = 0, revision = -1
@@ -22,10 +14,37 @@ private struct GPUShape {
     }
 }
 
+private final class LayerSurface {
+    let color: MTLTexture, depth: MTLTexture
+    init?(_ device: MTLDevice, width:Int, height:Int) {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.bgra8Unorm,width:width,height:height,mipmapped:false)
+        d.usage = [.renderTarget,.shaderRead]
+        d.storageMode = .private
+        guard let color = device.makeTexture(descriptor:d) else { return nil }
+        self.color = color
+        d.pixelFormat = .depth32Float
+        guard let depth = device.makeTexture(descriptor:d) else { return nil }
+        self.depth = depth
+    }
+    func pass() -> MTLRenderPassDescriptor {
+        let p = MTLRenderPassDescriptor()
+        let c = p.colorAttachments[0]!
+        c.texture = color; c.loadAction = .clear; c.storeAction = .store
+        c.clearColor = MTLClearColorMake(0,0,0,0)
+        p.depthAttachment.texture = depth
+        p.depthAttachment.loadAction = .clear
+        p.depthAttachment.storeAction = .store
+        p.depthAttachment.clearDepth = 1
+        return p
+    }
+}
+
 final class Renderer: NSObject, MTKViewDelegate {
     let engine: Engine
     private let device: MTLDevice, queue: MTLCommandQueue
     private let mesh, dots, film, trace: MTLRenderPipelineState
+    private let compose: MTLRenderPipelineState
+    private var layers = [LayerSurface]()
     private let depth, overlay: MTLDepthStencilState
     private var cache: CVMetalTextureCache?
     private var live = GPUShape(), memory = GPUShape()
@@ -44,8 +63,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.depthAttachmentPixelFormat = .depth32Float
             let c = d.colorAttachments[0]!
             c.pixelFormat = .bgra8Unorm
-            c.isBlendingEnabled = true
-            c.sourceRGBBlendFactor = .sourceAlpha
+            c.isBlendingEnabled = vertex != "geometryVertex"
+            c.sourceRGBBlendFactor = vertex == "composeVertex" ? .one : .sourceAlpha
             c.destinationRGBBlendFactor = .oneMinusSourceAlpha
             c.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             return try device.makeRenderPipelineState(descriptor:d)
@@ -53,6 +72,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         mesh = try pipeline("geometryVertex","meshFragment")
         dots = try pipeline("geometryVertex","dotFragment")
         film = try pipeline("filmVertex","filmFragment")
+        compose = try pipeline("composeVertex","composeFragment")
         trace = try pipeline("traceVertex","traceFragment")
         let d = MTLDepthStencilDescriptor()
         d.depthCompareFunction = .lessEqual
@@ -79,7 +99,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let state = engine.snapshot(), slots.wait(timeout:.now()) == .success else { return }
         engine.watch.prepare(view, now: now)
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let cmd = queue.makeCommandBuffer(), let encoder = cmd.makeRenderCommandEncoder(descriptor:pass) else {
+              let cmd = queue.makeCommandBuffer() else {
             slots.signal(); return
         }
         let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
@@ -87,8 +107,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let map = o.mode == .map, orbit = map && !state.firstPerson
         let current = now-state.timestamp < 0.35
         let thermal = ProcessInfo.processInfo.thermalState
-        let rate = o.quality == .eco || thermal.rawValue >= 2 ? 30 :
-            (o.quality == .high && map ? (view.window?.screen.maximumFramesPerSecond ?? 60) : 60)
+        let t = o.tuning
+        let maxFPS = view.window?.screen.maximumFramesPerSecond ?? 60
+        let preference = t.fps == 0 ? (o.quality == .high && map ? maxFPS : 60) : t.fps
+        let rate = o.quality == .eco || thermal.rawValue >= 2 ? 30 : min(maxFPS,preference)
         if view.preferredFramesPerSecond != rate { view.preferredFramesPerSecond = rate }
         let aspect = Float(view.drawableSize.width / max(1,view.drawableSize.height))
         let (camera,crop) = projection(state.lens,aspect,orientation)
@@ -107,10 +129,65 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.wire = SIMD4(o.wireTint.rgb,o.lineWidth)
         u.effect = [map ? 1000 : o.visibleLimit,o.brightness,o.glow,0]
         u.timing = [engine.seconds(now),o.speed,Float(Sweep.allCases.firstIndex(of:o.sweep) ?? 0),0]
-        func bind() {
+        u.gain = [t.liveGain,t.modelGain,0,t.flash]
+        u.color = [t.saturation,t.cameraRelief,t.nearHighlight,t.fading]
+        u.eye = state.pose[3]
+        if o.mode == .night {
+            if t.palette == .spectrum {
+                u.spectrum.x = o.front ? 0.10 + t.warm * 0.08 : t.warm
+                u.spectrum.y = o.front ? o.nearLimit : t.cool
+            }
+            u.spectrum.z = state.reliable ? t.gridMix : 0
+            u.spectrum.w = o.front ? t.gridPitch * 0.15 : t.gridPitch
+        }
+        func bind(_ encoder:MTLRenderCommandEncoder) {
             encoder.setVertexBytes(&u,length:MemoryLayout<Params>.stride,index:2)
             encoder.setFragmentBytes(&u,length:MemoryLayout<Params>.stride,index:2)
         }
+        func drawShape(_ shape: GPUShape, kind: Float, surface:LayerSurface) {
+            guard let encoder = cmd.makeRenderCommandEncoder(descriptor:surface.pass()) else { return }
+            defer { encoder.endEncoding() }
+            encoder.setDepthStencilState(depth)
+            guard let vertices = shape.vertices else { return }
+            encoder.setVertexBuffer(vertices,offset:0,index:0)
+            encoder.setVertexBuffer(shape.faces ?? vertices,offset:0,index:1)
+            u.mode = [0,o.density,kind,0]
+            if shape.faces != nil && o.style != .points {
+                u.mode.x = o.style == .wire ? 1 : o.style == .solid ? 2 : 3
+                encoder.setRenderPipelineState(mesh)
+                bind(encoder)
+                encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:shape.elements)
+            }
+            if o.style == .points || o.style == .mixed || shape.faces == nil {
+                u.mode.x = 0
+                encoder.setRenderPipelineState(dots)
+                bind(encoder)
+                encoder.drawPrimitives(type:.point,vertexStart:0,vertexCount:shape.count)
+            }
+        }
+        let showLive = o.showsLive && current && t.liveOpacity > 0 && !state.live.samples.isEmpty
+        let showModel = o.showsModel && (orbit || (state.reliable && current)) &&
+            t.modelOpacity > 0 && !state.memory.samples.isEmpty
+        let count = (showLive ? 1 : 0) + (showModel ? 1 : 0)
+        let w = drawable.texture.width, h = drawable.texture.height
+        if let first = layers.first, first.color.width != w || first.color.height != h { layers.removeAll() }
+        if !o.showsLive || !o.showsModel, layers.count == 2 { layers.removeLast() }
+        while layers.count < count {
+            guard let surface = LayerSurface(device,width:w,height:h) else {
+                engine.renderFailure("图层显存不足，请降低画质")
+                slots.signal(); return
+            }
+            layers.append(surface)
+        }
+        if showLive {
+            live.upload(state.live,state.sequence,device)
+            drawShape(live,kind:0,surface:layers[0])
+        }
+        if showModel {
+            memory.upload(state.memory,state.revision,device)
+            drawShape(memory,kind:map ? 3 : o.mode == .night ? 1 : 2,surface:layers[count-1])
+        }
+        guard let encoder = cmd.makeRenderCommandEncoder(descriptor:pass) else { slots.signal(); return }
         if (o.mode == .night || (map && !orbit && state.reliable)), current, o.camera > 0, let image = state.image,
            let y = texture(image,0),let c = texture(image,1) {
             u.effect.w = o.camera
@@ -129,43 +206,25 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.setRenderPipelineState(film)
             encoder.setFragmentTexture(CVMetalTextureGetTexture(y),index:0)
             encoder.setFragmentTexture(CVMetalTextureGetTexture(c),index:1)
-            bind()
+            bind(encoder)
             encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
             cmd.addCompletedHandler { _ in withExtendedLifetime((y,c,image)) {} }
         }
-        encoder.setDepthStencilState(depth)
-        func drawShape(_ shape: GPUShape, kind: Float) {
-            guard let vertices = shape.vertices else { return }
-            encoder.setVertexBuffer(vertices,offset:0,index:0)
-            encoder.setVertexBuffer(shape.faces ?? vertices,offset:0,index:1)
-            u.mode = [0,o.density,kind,0]
-            if shape.faces != nil && o.style != .points {
-                u.mode.x = o.style == .wire ? 1 : o.style == .solid ? 2 : 3
-                encoder.setRenderPipelineState(mesh)
-                bind()
-                encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:shape.elements)
-            }
-            if o.style == .points || o.style == .mixed || shape.faces == nil {
-                u.mode.x = 0
-                encoder.setRenderPipelineState(dots)
-                bind()
-                encoder.drawPrimitives(type:.point,vertexStart:0,vertexCount:shape.count)
-            }
-        }
-        if o.mode == .night && current {
-            live.upload(state.live,state.sequence,device)
-            drawShape(live,kind:0)
+        encoder.setDepthStencilState(overlay)
+        if count > 0 {
+            u.layers = [showLive ? t.liveOpacity : 0,showModel ? t.modelOpacity : 0,
+                        t.modelWeight,o.front ? t.seam * 0.4 : t.seam]
+            encoder.setRenderPipelineState(compose)
+            encoder.setFragmentTexture(layers[0].color,index:0)
+            encoder.setFragmentTexture(layers[0].depth,index:1)
+            encoder.setFragmentTexture(layers[count-1].color,index:2)
+            encoder.setFragmentTexture(layers[count-1].depth,index:3)
+            bind(encoder)
+            encoder.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
         }
         if orbit || (state.reliable && current) {
-            if map || o.history {
-                memory.upload(state.memory,state.revision,device)
-                if o.mode == .night { encoder.setDepthBias(0.00045,slopeScale:1,clamp:0.001) }
-                drawShape(memory,kind:map ? 3 : o.mode == .night ? 1 : 2)
-            }
-            encoder.setDepthBias(0,slopeScale:0,clamp:0)
-            encoder.setDepthStencilState(overlay)
             encoder.setRenderPipelineState(trace)
-            bind()
+            bind(encoder)
             renderRoute(state,encoder,orbit)
         }
         encoder.endEncoding()

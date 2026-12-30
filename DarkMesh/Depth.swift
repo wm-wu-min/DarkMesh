@@ -37,7 +37,7 @@ struct Lens {
         aspect = w/h
     }
 
-    func grid(_ depth: CVPixelBuffer, confidence: CVPixelBuffer?, step: Int, limit: Float) -> (DepthGrid, SIMD3<Float>?) {
+    func grid(_ depth: CVPixelBuffer, confidence: CVPixelBuffer?, step: Int, limit: Float, confidenceFloor: Int = 1, edgeScale: Float = 1, stepSupport: Bool = false) -> (DepthGrid, SIMD3<Float>?) {
         let w = CVPixelBufferGetWidth(depth), h = CVPixelBufferGetHeight(depth)
         let empty = DepthGrid(width:0,height:0,points:[],triangles:[])
         guard w >= 3, h >= 3, step > 0, step <= min(w,h), fx > 0, fy > 0,
@@ -67,7 +67,7 @@ struct Lens {
                 x = Int(source.x)
                 y = Int(source.y)
             }
-            if let c, c[y*row+x] == 0 { return .nan }
+            if let c, Int(c[y*row+x]) < confidenceFloor { return .nan }
             let d = z[y*stride+x]
             return d > (closeUp ? 0.10 : 0.08) && d <= limit ? d : .nan
         }
@@ -85,20 +85,60 @@ struct Lens {
         }
         // Reject discontinuities, including the diagonal. Do not bridge invalid returns.
         let factor = min(0.09, 2.6 * Float(step) / (fx*Float(w)))
+        // A steep tread viewed at a grazing angle can exceed the ordinary
+        // cutoff. Require a continuous measured profile, never an inferred
+        // riser across a jump. Work in inverse depth along the image segment.
+        func supported(_ a:Int,_ b:Int,_ threshold:Float) -> Bool {
+            let start = -p[a].z, end = -p[b].z
+            let difference = abs(start-end)
+            if !stepSupport || closeUp { return difference < threshold }
+            guard difference < min(0.18,threshold*1.85) else { return false }
+            let extensionNeeded = difference >= threshold
+            if !extensionNeeded && step == 1 { return true }
+            let dx = b%nx - a%nx, dy = b/nx - a/nx
+            let x = a%nx*step + step/2, y = a/nx*step + step/2
+            let noise = min(0.018,0.004 + min(start,end)*0.006)
+            if step == 1 {
+                // At native resolution require matching slopes on both sides.
+                guard (0..<w).contains(x-dx), (0..<w).contains(x+2*dx),
+                      (0..<h).contains(y-dy), (0..<h).contains(y+2*dy) else { return false }
+                let tolerance = noise + difference*0.22
+                return abs(read(x-dx,y-dy)-(2*start-end)) < tolerance &&
+                       abs(read(x+2*dx,y+2*dy)-(2*end-start)) < tolerance
+            }
+            let tolerance = extensionNeeded ? min(noise+difference*0.08,difference*0.27)
+                                            : min(0.035,noise*1.7+difference*0.12)
+            var last = start
+            for j in 1..<step {
+                let z = read(x+j*dx,y+j*dy)
+                let t = Float(j)/Float(step)
+                let expected = (start*end)/(end+(start-end)*t)
+                guard abs(z-expected) < tolerance,
+                      abs(z-last) < difference/Float(step) + noise*1.6 else { return false }
+                last = z
+            }
+            return abs(end-last) < difference/Float(step) + noise*1.6
+        }
         @inline(__always) func triangle(_ a: Int, _ b: Int, _ c: Int) {
             let x = -p[a].z, y = -p[b].z, z = -p[c].z
             let edge = factor * min(x,y,z)
-            let threshold = closeUp ? min(0.016,0.004+edge) : min(0.16,0.024+edge)
-            guard abs(x-y) < threshold, abs(y-z) < threshold, abs(z-x) < threshold else { return }
+            let threshold = (closeUp ? min(0.016,0.004+edge) : min(0.16,0.024+edge)) * edgeScale
+            guard supported(a,b,threshold), supported(b,c,threshold), supported(c,a,threshold) else { return }
             indices.append(UInt32(a)); indices.append(UInt32(b)); indices.append(UInt32(c))
         }
         for j in 1..<ny {
             for i in 1..<nx {
                 let d = j*nx+i, a = d-nx-1, b = d-nx, c = d-1
-                if !p[b].z.isFinite || !p[c].z.isFinite || abs(p[a].z-p[d].z) < abs(p[b].z-p[c].z) {
+                let ad = abs(p[a].z-p[d].z), bc = abs(p[b].z-p[c].z)
+                // Do not flip diagonals with millimetric noise on flat surfaces.
+                let stable = stepSupport && !closeUp && abs(ad-bc) < 0.006
+                let before = indices.count
+                if !p[b].z.isFinite || !p[c].z.isFinite || (stable ? (i+j).isMultiple(of:2) : ad < bc) {
                     triangle(a,c,d); triangle(a,d,b)
+                    if stepSupport && before == indices.count { triangle(a,c,b); triangle(b,c,d) }
                 } else {
                     triangle(a,c,b); triangle(b,c,d)
+                    if stepSupport && before == indices.count { triangle(a,c,d); triangle(a,d,b) }
                 }
             }
         }

@@ -73,6 +73,25 @@ enum DepthTests {
             precondition(zs[0] == zs[1] && zs[1] == zs[2])
         }
 
+        // Downsampling must distinguish a continuous sloped tread from
+        // identical endpoints separated by a void or a sharp step.
+        var oblique = lens
+        oblique.fx = 32
+        func faces(_ frame:CVPixelBuffer,enabled:Bool = true,confidence:CVPixelBuffer? = nil) -> DepthGrid {
+            oblique.grid(frame,confidence:confidence,step:2,limit:4,stepSupport:enabled).0
+        }
+        let ramp = depth(8,8) { _,y in y <= 3 ? 1 : y == 4 ? 1.029 : 1.06 }
+        checkTriangles(faces(ramp,enabled:false),12)
+        checkTriangles(faces(ramp),18)
+        let stair = depth(8,8) { _,y in y < 4 ? 1 : 1.06 }
+        checkTriangles(faces(stair),12)
+        let slit = depth(8,8) { _,y in y == 4 ? .nan : 1 }
+        checkTriangles(faces(slit),12)
+        let low = buffer(kCVPixelFormatType_OneComponent8,8,8) { _,y -> UInt8 in y == 4 ? 0 : 2 }
+        checkTriangles(faces(ramp,confidence:low),12)
+        checkTriangles(oblique.grid(stair,confidence:nil,step:1,limit:4,stepSupport:true).0,84)
+        print("PASS measured slope connectivity without bridging steps, missing or low-confidence rows")
+
         // Center smoothing must retain an isolated real depth return.
         let isolated = depth { x, y in x == 2 && y == 2 ? 0.5 : 2 }
         let (_, near) = lens.grid(isolated, confidence: nil, step: 1, limit: 4)

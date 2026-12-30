@@ -18,6 +18,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var attemptedFallback = false
     private var lastUsable: Double = 0
     private var active = false, running = false, startStamp: Double = 0
+    private var stabilizer = StableDepth()
+    private let simplifier = DispatchQueue(label:"DarkMesh.displayMesh", qos:.utility)
+    private var displayMesh: Geometry?
+    private var displayRevision = 0, displayEpoch = 0
+    private var simplifying = false
     private var lastHUD: Double = 0, lastExpiry: Double = 0, lastFusion: Double = 0
     private var noticeEnd: Double = 0, logTime: Double = 0, sensorCount = 0
     private var orientation = UIInterfaceOrientation.portrait
@@ -66,7 +71,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         super.init()
         if let stored = UserDefaults.standard.data(forKey:"options"),
            var options = try? JSONDecoder().decode(Options.self,from:stored) {
-            if options.mode != .night { options.style = .wire }
+            if options.mode != .night { options.style = options.tuning.nightStyle }
             if !UserDefaults.standard.bool(forKey:"overlapMigrated") { options.hud.insert(.overlap) }
             options.mode = .night
             options.paused = false
@@ -104,6 +109,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.spacePoints = scans.count
         stats.canPromoteMap = !spaceActive && fusion.count > 0 && (manual || scans.count == 0)
         var snapshot = scene
+        if let displayMesh { snapshot.memory = displayMesh }
+        snapshot.revision = displayRevision
+        stats.modelFaces = scene.memory.indices.count/3
+        stats.renderedFaces = snapshot.memory.indices.count/3
+        stats.liveFaces = snapshot.live.indices.count/3
         if stats.singleFrame {
             snapshot.path = []
             snapshot.marks = []
@@ -168,6 +178,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.distance = nil; scene.reliable = false; scene.image = nil
         scene.firstPerson = false
         scene.live = Geometry(); scene.scannerReturns = []; scene.sequence += 1
+        stabilizer = StableDepth()
         lastGrid = nil; nearDepth = nil; hit = nil; breakPath = true
         finishScan()
     }
@@ -326,7 +337,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             (lowPower ? 92 : o.quality == .high || o.mode == .scanner ? 256 : 150)
         let factor = o.style == .points ? 1 : o.complexity
         let step = max(1,Int((Float(width)/(target*sqrt(factor))).rounded()))
-        let (grid,center) = lens.grid(depth,confidence:confidence,step:step,limit:max(o.visibleLimit,o.captureLimit))
+        let tuning = o.tuning
+        let (grid,center) = lens.grid(depth,confidence:confidence,step:step,limit:max(o.visibleLimit,o.captureLimit),
+                                      confidenceFloor:tuning.confidence,edgeScale:tuning.edge,
+                                      stepSupport:o.mode == .night && tuning.steps && !o.front)
         let validCount = grid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) }
         if validCount > 0 { lastUsable = now }
         let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front)
@@ -375,17 +389,25 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             }
         } else { stats.overlap = nil }
         let time = seconds(now)
-        if o.mode == .night {
-            scene.live.samples = grid.points.map { Sample(position:(scene.pose*SIMD4($0,1)).xyz,time:time) }
+        if o.showsLive {
+            let points = stabilizer.filter(grid,pose:scene.pose,time:now,strength:tuning.smoothing,reliable:scene.reliable)
+            let pose = scene.pose
+            scene.live.samples = points.map { Sample(position:(pose*SIMD4($0,1)).xyz,time:time) }
             scene.live.indices = grid.triangles
             scene.sequence += 1
-            if proposal == nil && !spaceActive && scene.reliable && o.memory && now-lastFusion > (hot ? 1.0 : 0.35) {
+        }
+        if o.mode == .night {
+            let modelOnly = tuning.source == .model
+            let interval = max(hot ? 0.8 : 0.1,1.0/Double(tuning.fusionHz))
+            let canUpdate = !spaceActive || modelOnly || (tuning.source == .blend && tuning.sharedRefresh)
+            if proposal == nil && canUpdate && scene.reliable && (o.memory || modelOnly) && now-lastFusion >= interval {
                 lastFusion = now
-                passive.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit)
-                refresh()
+                fusion.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit,
+                                 weightLimit:Int(tuning.weight),confirmations:Int(tuning.confirmations))
+                refresh(continuous:true)
             }
-            stats.count = spaceActive ? scans.count : validCount
-        } else if hold && scene.reliable && now-scanTime > max(hot ? 0.35 : 0.1,0.24/Double(o.speed)) {
+            stats.count = spaceActive || modelOnly ? fusion.count : validCount
+        } else if hold && scene.reliable && now-scanTime > max(hot ? 0.35 : 0.1,1/Double(tuning.scanHz)) {
             capture(grid,now)
         }
         if proposal == nil && o.retention > 0 && now-lastExpiry > 2 && !readOnly && !stats.singleFrame {
@@ -397,10 +419,39 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         publish()
     }
 
-    func refresh() {
+    func refresh(continuous: Bool = false) {
         scene.memory = fusion.geometry()
         scene.revision += 1
         stats.count = fusion.count
+        updateMesh(invalidate:!continuous)
+    }
+
+    // The visible LOD owns a matched pair of samples and indices. A newer
+    // revision never borrows old indices, even after compaction or erasure.
+    private func updateMesh(invalidate:Bool) {
+        let fraction = o.tuning.faces
+        if invalidate || fraction >= 1 || scene.memory.indices.isEmpty || o.style == .points {
+            displayEpoch += 1
+            displayMesh = nil
+        }
+        if displayMesh == nil { displayRevision += 1 }
+        guard fraction < 1, !scene.memory.indices.isEmpty, o.style != .points, !simplifying else { return }
+        simplifying = true
+        let original = scene.memory, epoch = displayEpoch, revision = scene.revision
+        simplifier.async { [self] in
+            let indices = DisplayMesh.simplify(original, fraction:fraction)
+            worker.async { [self] in
+                simplifying = false
+                if epoch == displayEpoch && o.tuning.faces == fraction {
+                    displayMesh = Geometry(samples:original.samples,indices:indices)
+                    displayRevision += 1
+                    publish()
+                }
+                if epoch != displayEpoch || scene.revision != revision || o.tuning.faces != fraction {
+                    updateMesh(invalidate:false)
+                }
+            }
+        }
     }
     func fit() {
         scene.firstPerson = false
@@ -433,10 +484,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func capture(_ grid: DepthGrid,_ now: Double) {
         scene.scanView = scene.pose.inverse
         scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.captureLimit,
-                        policy: o.updateMovedObjects ? .rescan : .accumulate)
+                        policy: o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight))
         scanTime = now
         lastOverlap = 0
-        refresh()
+        refresh(continuous:true)
     }
     private func finishScan() {
         if hold { scans.endScan() }
@@ -492,6 +543,15 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func apply(_ value: Options) {
         let old = o
         scene.options = value
+        if old.showsLive != value.showsLive || old.mode != value.mode {
+            stabilizer = StableDepth()
+            scene.live = Geometry()
+            scene.sequence += 1
+        }
+        if old.tuning.source != value.tuning.source { lastFusion = -.infinity }
+        if old.style != value.style || old.tuning.faces != value.tuning.faces {
+            updateMesh(invalidate:old.style != value.style)
+        }
         if value.paused || (value.mode != .scanner && !(value.mode == .map && scene.firstPerson)) { finishScan() }
         if value.mode != .map { manual = value.mode == .scanner || spaceActive || readOnly }
         if old.source != value.source {
@@ -517,7 +577,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
               CACurrentMediaTime()-scene.timestamp < 0.35 else {
             notice("等待新鲜的前置深度帧"); return
         }
-        let (grid,_) = scene.lens.grid(buffer,confidence:nil,step:1,limit:o.nearLimit)
+        let (grid,_) = scene.lens.grid(buffer,confidence:nil,step:1,limit:o.nearLimit,edgeScale:o.tuning.edge)
         let still = Fusion(closeUp:true)
         let angle: Float = orientation == .portrait ? -.pi/2 : orientation == .landscapeLeft ? .pi : 0
         let transform = simd_float4x4(simd_quatf(angle:angle,axis:[0,0,1]))
@@ -529,6 +589,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.singleFrame = true
         scene.memory = still.geometry()
         scene.revision += 1
+        updateMesh(invalidate:true)
         stats.count = still.count
         scene.live = Geometry()
         nearDepth = nil
@@ -782,6 +843,7 @@ extension Engine {
         spaceFromLocal = matrix_identity_float4x4
         scene.options.source = source
         scene.options.mode = .night
+        if scene.options.tuning.source == .model { scene.options.tuning.source = .blend }
         scene.options.history = true
         scene.options.paused = false
         scene.options.style = .points

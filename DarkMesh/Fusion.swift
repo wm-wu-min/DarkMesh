@@ -125,11 +125,11 @@ final class Fusion {
     }
 
     func integrate(_ grid: DepthGrid, pose: simd_float4x4, time: Float, range: Float,
-                   policy: UpdatePolicy = .passive) {
+                   policy: UpdatePolicy = .passive, weightLimit: Int = 15, confirmations: Int = 3) {
         guard range > 0, time.isFinite else { return }
         // Reclaim confirmed empty voxels before evicting unrelated map data.
         if policy != .accumulate {
-            removeContradictions(grid, pose: pose, range: range, immediate: policy == .rescan)
+            removeContradictions(grid, pose: pose, range: range, immediate: policy == .rescan, confirmations:confirmations)
         }
         if count >= Self.pointLimit {
             // Evict the least recently seen quarter. Break timestamp ties by
@@ -142,6 +142,7 @@ final class Fusion {
                 return s.time >= limit
             }
         }
+        let cap = UInt8(max(1,min(64,weightLimit)))
         var remap = [UInt32](repeating: .max, count: grid.points.count)
         let initial = UInt32(count)
         for (i, p) in grid.points.enumerated() {
@@ -154,11 +155,11 @@ final class Fusion {
                 let j = Int(idx)
                 remap[i] = idx
                 var sample = mesh.samples[j]
-                let delta = (world - sample.position) / Float(weights[j] + 1)
+                let delta = (world - sample.position) / Float(min(weights[j],cap) + 1)
                 sample.position += delta
                 sample.time = time
                 mesh.samples[j] = sample
-                weights[j] = min(weights[j] + 1, 15)
+                weights[j] = min(weights[j] + 1, cap)
                 misses[j] = 0
             } else if count < Self.pointLimit {
                 let idx = UInt32(count)
@@ -194,12 +195,12 @@ final class Fusion {
 
     // A farther return is evidence of free space only in front of that
     // return. Unknown pixels, silhouettes and nearer occluders are protected.
-    private func removeContradictions(_ grid: DepthGrid, pose: simd_float4x4, range: Float, immediate: Bool) {
+    private func removeContradictions(_ grid: DepthGrid, pose: simd_float4x4, range: Float, immediate: Bool, confirmations: Int) {
         let w = grid.width, h = grid.height
         guard count > 0, w >= 3, h >= 3, w*h == grid.points.count,
               let k = grid.intrinsics, k.x > 0, k.y > 0 else { return }
         let inverse = pose.inverse
-        let threshold: UInt8 = immediate ? 1 : 3
+        let threshold: UInt8 = immediate ? 1 : UInt8(min(10,max(2,confirmations)))
         let budget = immediate ? count : min(count, 20_000)
         var dirty = false
         let offsets = [0, -1, 1, -w, w]

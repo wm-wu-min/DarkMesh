@@ -27,6 +27,14 @@ DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR
 | 扫描 | 轻触采集一次，长按连续采集，转向后继续 | 独立的手动地图，支持暂停、撤销上一轮、局部擦除和视野重合率 |
 | 地图 | 拖动旋转，捏合缩放，双击查看全图 | 查看进入地图前的图层、历史路线与朝向，可切换平移、俯视和第一人称 |
 
+### 光谱夜视
+
+在「夜视」点右上角三层图标，选择 **光谱线框 · 低亮实景**。预设使用 18% 相机实景，近处从红经橙、黄过渡到绿，远处转为青、蓝和淡紫。保留纯黑背景时，把相机实景调到零。网纹只画在有实测三角面的区域，网纹间距不代表测距精度。
+
+- 「仅实时」隐藏历史模型。「实时＋模型」分别绘制两层深度，同一表面按比例合成。「仅模型」隐藏即时画面，定位稳定时仍会更新模型。
+- 「边看边调」让画面保留在屏幕上，左右滑动参数列表，选择近端颜色距离、网纹间距、模型不透明度、面数或相机实景等参数。
+- 「高级调节」提供深度接缝、防抖、融合、连扫和刷新率控制。查看[图层与光谱设置](docs/guide.zh-CN.md#图层与光谱设置)了解哪些参数影响后续建图。
+
 **第一次扫描**：把手机对准有桌椅的墙角，等待定位稳定。切到「扫描」，轻触一次。缓慢向侧面转动，保留部分视野重叠，再扫一次。进入「地图」旋转检查拼接。回到「扫描」或对应地图，点文件夹 →「保存空间副本」。
 
 - **两点测量**：用图层菜单标记准星处的 A 点，移动到 B 点后点提示条，读取空间距离和高差。
@@ -98,7 +106,8 @@ xcrun devicectl list devices
 | 深度与位姿 | [Depth](DarkMesh/Depth.swift) · [Tracking](DarkMesh/Tracking.swift) | 相机内参反投影、无效深度过滤、ARKit 追踪、Core Motion 姿态约束与点到平面配准 |
 | 跨镜头对齐 | [Alignment](DarkMesh/Alignment.swift) · [选点界面](DarkMesh/AlignmentView.swift) | 三点刚体配准、局部迭代细化、误差与重叠检查 |
 | 空间融合 | [Fusion](DarkMesh/Fusion.swift) | 后置 2.5 cm、前置 3 mm 体素加权融合、深度跳变过滤、历史冲突清理，每层最多 24 万点和 72 万个三角面 |
-| 实时绘制 | [Renderer](DarkMesh/Renderer.swift) · [Shaders](DarkMesh/Shaders.swift) | Metal 深度测试、线框、点精灵与基于实测点的扫描动画 |
+| 实时绘制 | [Renderer](DarkMesh/Renderer.swift) · [Shaders](DarkMesh/Shaders.swift) | Metal 双深度合成、距离光谱、空间网纹、点精灵与实测扫描动画 |
+| 显示调节 | [参数](DarkMesh/VisionControls.swift) · [深度防抖](DarkMesh/StableDepth.swift) · [网格简化](DarkMesh/DisplayMesh.swift) | 重投影、保留边界的显示减面、实时调节与持久化 |
 | 轨迹与返程 | [RouteCorrection](DarkMesh/RouteCorrection.swift) · [ReturnGuide](DarkMesh/ReturnGuide.swift) | AR 锚点局部修正与分段回溯 |
 | 项目管理 | [Archive](DarkMesh/Archive.swift) · [Projects](DarkMesh/Projects.swift) | 本地归档、ARWorldMap 恢复、PLY / OBJ / CSV 导出 |
 

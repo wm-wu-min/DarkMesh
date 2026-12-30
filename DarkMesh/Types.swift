@@ -39,12 +39,79 @@ enum DepthSource: String, CaseIterable {
     case trueDepth = "前置 TrueDepth · 精扫"
 }
 
+enum NightSource: String, Codable, CaseIterable {
+    case live = "仅实时", blend = "实时＋模型", model = "仅模型"
+}
+
+enum NightPalette: String, Codable, CaseIterable {
+    case spectrum = "距离光谱", custom = "自选颜色"
+}
+
+struct Tuning: Codable, Equatable {
+    var palette = NightPalette.spectrum
+    var warm: Float = 0.40, cool: Float = 4.5
+    var gridMix: Float = 0.72, gridPitch: Float = 0.065
+    var steps = true
+    var source: NightSource = .blend
+    var liveOpacity: Float = 0.90, modelOpacity: Float = 0.90
+    var liveGain: Float = 0.88, modelGain: Float = 0.82
+    var modelWeight: Float = 0.68, seam: Float = 0.035
+    var smoothing: Float = 0.50, faces: Float = 1
+    var saturation: Float = 0.96, cameraRelief: Float = 0.65
+    var nearHighlight: Float = 0.45, fading: Float = 0.40
+    var fusionHz: Float = 3, weight: Float = 15, confirmations: Float = 3
+    var edge: Float = 1, confidence: Int = 1, fps: Int = 0
+    var scanHz: Float = 5, flash: Float = 0.6
+    var scannerPreview = false
+    var sharedRefresh = false
+    var nightStyle: Style = .wire, scanStyle: Style = .points
+    var mapStyle: Style?
+}
+
 struct Options: Codable, Equatable {
+    // Older preferences have no tuning block. Keep the previous history choice.
+    private var adjustments: Tuning?
+    var tuning: Tuning {
+        get { adjustments ?? Tuning(source:history ? .blend : .live,nightStyle:mode == .night ? style : .wire) }
+        set { adjustments = newValue }
+    }
+    var showsLive: Bool { mode == .night ? tuning.source != .model : mode == .scanner && tuning.scannerPreview }
+    var showsModel: Bool { mode == .night ? tuning.source != .live : mode == .map || history }
+
+    mutating func spectrumPreset() {
+        let defaults = Tuning()
+        tuning.source = .blend
+        tuning.palette = .spectrum
+        tuning.warm = defaults.warm; tuning.cool = defaults.cool
+        tuning.gridMix = defaults.gridMix; tuning.gridPitch = defaults.gridPitch
+        tuning.steps = true
+        tuning.nightStyle = .wire; style = .wire
+        tuning.liveOpacity = defaults.liveOpacity; tuning.modelOpacity = defaults.modelOpacity
+        tuning.liveGain = defaults.liveGain; tuning.modelGain = defaults.modelGain
+        tuning.saturation = defaults.saturation; tuning.cameraRelief = defaults.cameraRelief
+        tuning.nearHighlight = defaults.nearHighlight; tuning.fading = defaults.fading
+        tuning.modelWeight = defaults.modelWeight; tuning.seam = defaults.seam
+        tuning.smoothing = defaults.smoothing
+        lineWidth = 1; brightness = 1; glow = 0.24; camera = 0.18
+    }
+
+    mutating func restoreDisplayDefaults() {
+        let defaults = Options()
+        tuning = Tuning()
+        style = mode == .scanner ? .points : .wire
+        pointTint = defaults.pointTint; wireTint = defaults.wireTint
+        pointSize = defaults.pointSize; density = defaults.density
+        lineWidth = defaults.lineWidth; complexity = defaults.complexity
+        brightness = defaults.brightness; glow = defaults.glow; camera = 0
+        displayRange = defaults.displayRange; scanRange = defaults.scanRange
+        nearLimit = defaults.nearLimit; sweep = defaults.sweep
+        quality = defaults.quality; speed = defaults.speed
+    }
     var mode = Mode.night
     var style = Style.wire
     var pointTint = Tint.mint, wireTint = Tint.mint
     var pointSize: Float = 4, density: Float = 1, lineWidth: Float = 1, complexity: Float = 1
-    var brightness: Float = 1, glow: Float = 0.5, displayRange: Float = 6, scanRange: Float = 5
+    var brightness: Float = 1, glow: Float = 0.24, displayRange: Float = 6, scanRange: Float = 5
     var speed: Float = 1, retention: Float = 0, camera: Float = 0
     var sweep = Sweep.radial, quality = Quality.auto
     var memory = true, history = true, record = true, showPath = true, paused = false
@@ -78,6 +145,7 @@ struct Stats {
     var space = false, needsAlignment = false, walking = false
     var autoAligning = false
     var spacePoints = 0, canPromoteMap = false
+    var modelFaces = 0, renderedFaces = 0, liveFaces = 0
     var overlap: Float?
     var guideText = ""
     var ruler = ""

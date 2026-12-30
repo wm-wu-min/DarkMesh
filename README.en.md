@@ -23,6 +23,10 @@ Install the iOS and watchOS SDKs and set `DEVELOPMENT_TEAM` and `DARKMESH_APP_ID
 
 ## First scan
 
+In **夜视**, open Layers and tap **光谱线框 · 低亮实景** for a faint camera background and a radial red-to-violet wireframe. Use **边看边调** to adjust the visible result and **高级调节** for depth, fusion and performance controls. The grid is a material drawn only over measured faces. Set its share to zero to see the original triangle edges. Display simplification leaves saved geometry intact.
+
+Choose live depth (**仅实时**), a depth-aware blend (**实时＋模型**) or the continuously updated model (**仅模型**). Model-only mode writes to an aligned shared scene while tracking is reliable. Mixed mode requires explicit opt-in for automatic updates to a shared scene.
+
 1. Start in **夜视** (Night Vision). Aim at a corner with furniture and wait for stable tracking. Use the layers menu to change the rendering style or measure between two points.
 2. Switch to **扫描** (Scanner). Tap to capture a frame or hold to accumulate. Turn slowly, keeping some overlap, and scan again. The overlap indicator refers only to valid depth samples in the current view.
 3. Open **地图** (Map). Drag to orbit, pinch to zoom and double-tap to fit. The automatic night layer and manual scans are separate. The map displays the last active layer.

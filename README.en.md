@@ -42,7 +42,9 @@ Tap the stacked layers button and choose **切至前置 · 自动对齐** or **�
 
 ### Apple Watch viewfinder
 
-Open DarkMesh on both devices and keep the iPhone app in the foreground. The watchOS 10+ companion requests downscaled frames of the real Metal output over WatchConnectivity. Tap the preview to toggle crop or fit. In front TrueDepth Night Vision, tap **精扫** to capture and **加入空间** to add the model to the scene. **采集** takes a single scan when tracking is stable. The viewfinder is bandwidth-limited and clears stale imagery. It does not record video.
+Open DarkMesh on both devices and keep the iPhone app in the foreground. The watchOS 10+ companion requests downscaled frames of the real Metal output over WatchConnectivity. Tap the preview to toggle crop or fit. In front TrueDepth Night Vision, tap **精扫** to capture and **加入空间** to add the model to the scene. **采集** takes a single scan when tracking is stable. In Scanner the watch adds live, unsaved depth to its viewfinder even when the map is empty. The phone still requires a deliberate scan. Previews are bandwidth-limited, clear stale imagery and do not record video.
+
+If WatchConnectivity is unavailable, the watch tries a local Wi-Fi connection. Keep both devices on the same private IPv4 subnet. If needed, tap Wi-Fi on the watch and enter the phone address from **设备设置 → Apple Watch**. Approve the matching code on the phone only after comparing it with your own watch. The encrypted local stream and shutter can be disabled or revoked in that section.
 
 **复扫更新旧物体** in the Scanner layers menu is on by default. A rescan removes old geometry when new depth and its neighbors show a farther surface behind it. Missing depth, nearer occlusion and out-of-view regions are protected. Disable this switch to accumulate both positions. Expiry and memory limits still apply. Undo restores the previous scan.
 

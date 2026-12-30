@@ -62,14 +62,33 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState,
                  error: Error?) {
         if let error { print("DarkMesh Watch: \(error.localizedDescription)") }
-        if activationState == .activated { describe(session) }
+        if activationState == .activated {
+            describe(session)
+            DispatchQueue.main.async {
+                WatchNetwork.shared.advertise()
+                self.syncPeer(session.receivedApplicationContext)
+            }
+        }
+    }
+
+    func session(_ session: WCSession, didReceiveApplicationContext context: [String:Any]) {
+        DispatchQueue.main.async { self.syncPeer(context) }
+    }
+
+    private func syncPeer(_ fields:[String:Any]) {
+        guard let key = fields["watchPublic"] as? Data,
+              !UserDefaults.standard.bool(forKey:"watchLANRevoked") else { return }
+        WatchNetwork.shared.trust(key)
     }
 
     private func describe(_ session: WCSession) {
         print("DarkMesh WC paired=\(session.isPaired) installed=\(session.isWatchAppInstalled) reachable=\(session.isReachable)")
     }
 
-    func sessionWatchStateDidChange(_ session: WCSession) { describe(session) }
+    func sessionWatchStateDidChange(_ session: WCSession) {
+        describe(session)
+        DispatchQueue.main.async { WatchNetwork.shared.advertise() }
+    }
     func sessionReachabilityDidChange(_ session: WCSession) { describe(session) }
 
     private var sent = 0
@@ -91,33 +110,35 @@ final class WatchRelay: NSObject, WCSessionDelegate {
 
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                  replyHandler: @escaping ([String: Any]) -> Void) {
-        DispatchQueue.main.async { [self] in
-            guard UIApplication.shared.applicationState == .active else {
-                replyHandler(["accepted": false, "notice": "请在 iPhone 前台打开 DarkMesh",
-                              "time": Date().timeIntervalSince1970])
-                return
+        DispatchQueue.main.async { self.respond(message, replyHandler:replyHandler) }
+    }
+
+    func respond(_ message:[String:Any], replyHandler:@escaping ([String:Any])->Void) {
+        guard UIApplication.shared.applicationState == .active else {
+            replyHandler(["accepted": false, "notice": "请在 iPhone 前台打开 DarkMesh",
+                          "time": Date().timeIntervalSince1970])
+            return
+        }
+        switch message["op"] as? String {
+        case "snap":
+            var fields = metadata()
+            let sent = message["time"] as? Double ?? 0
+            let fresh = abs(Date().timeIntervalSince1970 - sent) < 2
+            let allowed = fresh && snap != nil && fields["ready"] as? Bool == true
+            fields["accepted"] = allowed
+            if allowed { snap?() }
+            replyHandler(fields)
+        case "preview":
+            // Never build up a backlog when transport is slow.
+            guard pending == nil else { replyHandler(metadata()); return }
+            let request = Request(reply: replyHandler)
+            pending = request
+            readableUntil = CACurrentMediaTime() + 1.5
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, id = request.id] in
+                guard let self, self.pending?.id == id else { return }
+                self.finish(nil)
             }
-            switch message["op"] as? String {
-            case "snap":
-                var fields = metadata()
-                let sent = message["time"] as? Double ?? 0
-                let fresh = abs(Date().timeIntervalSince1970 - sent) < 2
-                let allowed = fresh && snap != nil && fields["ready"] as? Bool == true
-                fields["accepted"] = allowed
-                if allowed { snap?() }
-                replyHandler(fields)
-            case "preview":
-                // Never build up a backlog when transport is slow.
-                guard pending == nil else { replyHandler(metadata()); return }
-                let request = Request(reply: replyHandler)
-                pending = request
-                readableUntil = CACurrentMediaTime() + 1.5
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, id = request.id] in
-                    guard let self, self.pending?.id == id else { return }
-                    self.finish(nil)
-                }
-            default: replyHandler(["accepted": false])
-            }
+        default: replyHandler(["accepted": false])
         }
     }
 
@@ -141,7 +162,7 @@ final class WatchRelay: NSObject, WCSessionDelegate {
 
     /// Scale the completed phone image on the GPU, before presenting. Only
     /// the small shared BGRA texture ever crosses to the CPU for JPEG encoding.
-    func sample(_ source: MTLTexture, command: MTLCommandBuffer, now: Double, hot: Bool) {
+    func sample(_ source: MTLTexture, command: MTLCommandBuffer, now: Double, hot: Bool, scanner: ScannerPreview?) {
         guard let id = pending?.id, !sampling, !source.isFramebufferOnly,
               now - lastSample >= (hot ? 0.25 : 0.125) else { return }
         let device = source.device
@@ -165,12 +186,24 @@ final class WatchRelay: NSObject, WCSessionDelegate {
         command.addCompletedHandler { [self] command in
             let complete = command.status == .completed
             encoding.async { [self] in
-                let data = complete ? autoreleasepool { Self.jpeg(target) } : nil
+                var livePixels = 0
+                let data = complete ? autoreleasepool { Self.jpeg(target,scanner:scanner,livePixels:&livePixels) } : nil
+                let visible = livePixels
                 DispatchQueue.main.async { [self] in
                     sampling = false
                     guard pending?.id == id else { return }
                     guard let data, CACurrentMediaTime() - now < 0.6 else { finish(nil); return }
                     var reply = fields
+                    if scanner != nil {
+                        if sent % 60 == 0 { print("DarkMesh scanner preview livePixels=\(visible)") }
+                        if visible == 0 {
+                            reply["notice"] = "范围内未测到深度"
+                            reply["ready"] = false
+                        } else if (reply["notice"] as? String)?.isEmpty == true {
+                            let tracking = reply["tracking"] as? String ?? ""
+                            reply["notice"] = "实时取景 · " + tracking
+                        }
+                    }
                     logFrame(data.count)
                     reply["jpeg"] = data
                     finish(reply)
@@ -179,13 +212,16 @@ final class WatchRelay: NSObject, WCSessionDelegate {
         }
     }
 
-    private static func jpeg(_ texture: MTLTexture) -> Data? {
+    private static func jpeg(_ texture: MTLTexture, scanner: ScannerPreview?, livePixels: inout Int) -> Data? {
         let w = texture.width, h = texture.height
         let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
         guard let canvas = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
               let bytes = canvas.data else { return nil }
         texture.getBytes(bytes, bytesPerRow: canvas.bytesPerRow, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        if let scanner {
+            livePixels = scanner.blend(into:bytes,width:w,height:h,row:canvas.bytesPerRow)
+        }
         guard let image = canvas.makeImage() else { return nil }
         let preview = UIImage(cgImage: image)
         for quality: CGFloat in [0.60, 0.38, 0.20] {

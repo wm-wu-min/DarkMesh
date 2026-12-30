@@ -67,6 +67,7 @@ func projection(_ lens: Lens, _ aspect: Float, _ orientation: UIInterfaceOrienta
 struct SceneState {
     var options = Options(), orbit = Orbit(), lens = Lens()
     var live = Geometry(), memory = Geometry()
+    var scannerReturns: [SIMD3<Float>] = []
     var revision = 0, sequence = 0
     var pose = matrix_identity_float4x4, scanView = matrix_identity_float4x4
     var path: [SIMD3<Float>] = []

@@ -26,6 +26,9 @@ private final class PreviewMonitor: NSObject, ObservableObject, WCSessionDelegat
     @Published var shutter = "采集"
     @Published var enabled = false
     @Published var sending = false
+    let lan = LANPreview()
+    private var useLAN = false
+    private var retryPaired = 0.0
     private var received = 0
     private var intervalStart = 0.0
     private var pulse: Timer?
@@ -63,17 +66,43 @@ private final class PreviewMonitor: NSObject, ObservableObject, WCSessionDelegat
         print("DarkMesh Watch session=\(activationState.rawValue), error=\(String(describing:error))")
         DispatchQueue.main.async { [weak self] in
             if let error { self?.status = error.localizedDescription }
+            if activationState == .activated, let self {
+                try? session.updateApplicationContext(["watchPublic":self.lan.identity.publicKey])
+                self.sync(session.receivedApplicationContext)
+            }
             self?.poll()
         }
     }
 
+    func session(_ session:WCSession,didReceiveApplicationContext fields:[String:Any]) {
+        DispatchQueue.main.async { self.sync(fields) }
+    }
+
+    private func sync(_ fields:[String:Any]) {
+        guard let host = fields["host"] as? String,
+              let peer = fields["phonePublic"] as? Data, peer.count == 32 else { return }
+        lan.setHost(host,peer:peer)
+        nextPoll = 0
+    }
+
+    func connect(_ address:String) {
+        lan.setHost(address)
+        inFlight = nil
+        nextPoll = 0
+        retryPaired = now+20
+        poll()
+    }
+
     func sessionReachabilityDidChange(_ session: WCSession) {
         print("DarkMesh Watch reachable=\(session.isReachable)")
-        DispatchQueue.main.async { [weak self] in self?.poll() }
+        DispatchQueue.main.async { [weak self] in
+            if session.isReachable { self?.retryPaired = 0 }
+            self?.poll()
+        }
     }
 
     private func unavailable(_ message: String) {
-        if status != message || picture != nil { print("DarkMesh Watch waiting: \(message)") }
+        if picture != nil { print("DarkMesh Watch preview paused") }
         status = message
         picture = nil
         enabled = false
@@ -82,31 +111,34 @@ private final class PreviewMonitor: NSObject, ObservableObject, WCSessionDelegat
     private func poll() {
         guard pulse != nil, let session else { return }
         if picture != nil && now-lastFrame > 1.6 { unavailable("画面已中断") }
-        guard session.activationState == .activated else {
-            unavailable("正在连接配对服务")
-            return
-        }
-        guard session.isCompanionAppInstalled else {
-            unavailable("等待 iPhone 同步安装信息")
-            return
-        }
-        guard session.isReachable else {
-            unavailable("iPhone 暂不可达，请靠近并打开 DarkMesh")
+        let paired = session.activationState == .activated && session.isReachable
+        if !paired && lan.host.isEmpty {
+            unavailable("点 Wi-Fi 输入手机地址")
             return
         }
         if inFlight != nil && now-started > 2 {
             inFlight = nil
+            retryPaired = now+15
             unavailable("等待 iPhone 响应")
         }
         guard inFlight == nil, now >= nextPoll else { return }
         started = now
         let token = UUID()
         inFlight = token
+        useLAN = !paired || (!lan.host.isEmpty && retryPaired > now)
+        if useLAN {
+            lan.request("preview") { [weak self] fields in self?.receive(fields,token) }
+            return
+        }
         session.sendMessage(["op":"preview"], replyHandler:{ [weak self] fields in
             DispatchQueue.main.async { self?.receive(fields,token) }
         }, errorHandler:{ [weak self] error in
             print("DarkMesh preview error \(error.localizedDescription)")
-            DispatchQueue.main.async { self?.receive([:],token) }
+            DispatchQueue.main.async {
+                guard self?.inFlight == token else { return }
+                self?.retryPaired = (self?.now ?? 0) + 15
+                self?.receive([:],token)
+            }
         })
     }
 
@@ -120,10 +152,13 @@ private final class PreviewMonitor: NSObject, ObservableObject, WCSessionDelegat
             nextPoll = now+0.45
             return
         }
+        // A reachable WCSession may still time out. Don't drop a working
+        // Wi-Fi stream to probe it. Retry on a reachability change or outage.
+        if useLAN { retryPaired = now + 8 }
         let front = fields["front"] as? Bool == true
         let still = fields["still"] as? Bool == true
         let mode = fields["mode"] as? String ?? ""
-        source = (front ? "前置" : "后置") + " · " + (still ? "单帧" : mode)
+        source = (front ? "前置" : "后置") + " · " + (useLAN ? "Wi-Fi" : still ? "单帧" : mode)
         if let meters = fields["distance"] as? Double, !still {
             distance = front ? String(format:"%.1f cm",meters*100) : String(format:"%.2f m",meters)
         } else { distance = "—" }
@@ -142,8 +177,15 @@ private final class PreviewMonitor: NSObject, ObservableObject, WCSessionDelegat
     }
 
     func capture() {
-        guard let session, session.isReachable, enabled, !sending, picture != nil else { return }
+        guard let session, (useLAN || session.isReachable), enabled, !sending, picture != nil else { return }
         sending = true
+        if useLAN {
+            lan.request("snap") { [weak self] reply in
+                self?.sending = false
+                WKInterfaceDevice.current().play(reply["accepted"] as? Bool == true ? .click : .failure)
+            }
+            return
+        }
         // A remote shutter is never queued for later delivery or retried.
         session.sendMessage(["op":"snap","time":Date().timeIntervalSince1970], replyHandler:{ reply in
             DispatchQueue.main.async {
@@ -162,6 +204,7 @@ private final class PreviewMonitor: NSObject, ObservableObject, WCSessionDelegat
 private struct Viewfinder: View {
     @ObservedObject var monitor: PreviewMonitor
     @State private var fit = false
+    @State private var entering = false
     private let mint = Color(red:0.33,green:1,blue:0.8)
 
     var body: some View {
@@ -196,13 +239,18 @@ private struct Viewfinder: View {
                     }.padding(.horizontal,5)
                 } else {
                     VStack(spacing:9) {
-                        Image(systemName:"viewfinder").font(.title2).foregroundStyle(mint)
-                        Text("DARKMESH").font(.system(size:12,weight:.bold,design:.monospaced)).tracking(1.4)
+                        Text("DARKMESH").font(.system(size:12,weight:.bold,design:.monospaced)).tracking(1.4).foregroundStyle(mint)
                         Text(monitor.status).foregroundStyle(.secondary).font(.footnote)
                             .multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
+                        Button { entering = true } label: {
+                            Label("Wi-Fi",systemImage:"wifi").font(.headline)
+                        }.tint(mint).frame(maxHeight:42)
                     }.padding(5)
                 }
             }.frame(width:w,height:h).clipped()
+        }
+        .sheet(isPresented:$entering) {
+            AddressEntry(current:monitor.lan.host) { monitor.connect($0) }
         }
     }
 }

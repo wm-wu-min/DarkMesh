@@ -679,6 +679,7 @@ private struct ControlPanel: View {
                  ? "物体朝向屏幕上方的前置镜头。建议先试 20–50 cm。在夜视中点单帧精扫，或切到扫描进行多角度融合。建图只使用深度，不读取 Face ID 身份信息。"
                  : "默认使用 ARKit。极暗时可尝试直连。选择前置 TrueDepth 可精扫小物体。空白区域代表未知，请勿依赖本应用判断通行安全。")
         }
+        WatchNetworkSettings()
         Section("空间与路径") {
             Toggle("空间记忆", isOn: $model.options.memory)
             Toggle("显示历史空间", isOn: $model.options.history)

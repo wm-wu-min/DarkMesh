@@ -167,7 +167,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if guide.status != .idle { stats.guideText = "返程暂停 · 等待定位" }
         stats.distance = nil; scene.reliable = false; scene.image = nil
         scene.firstPerson = false
-        scene.live = Geometry(); scene.sequence += 1
+        scene.live = Geometry(); scene.scannerReturns = []; scene.sequence += 1
         lastGrid = nil; nearDepth = nil; hit = nil; breakPath = true
         finishScan()
     }
@@ -357,6 +357,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.distance = center.map { simd_length($0) }
         hit = center.map { (scene.pose * SIMD4($0,1)).xyz }
         lastGrid = grid
+        scene.scannerReturns = o.mode == .scanner ? grid.points : []
         nearDepth = o.front && o.mode == .night ? depth : nil
         sensorCount += 1
         let forward = -scene.pose[2].xyz
@@ -497,6 +498,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             resetWorld(); start()
         }
         if old.mode != value.mode {
+            scene.scannerReturns = []
             stats.singleFrame = false
             stats.walking = false
             detail = nil

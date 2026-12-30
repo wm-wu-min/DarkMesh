@@ -170,7 +170,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         encoder.endEncoding()
         if orbit || current {
-            engine.watch.sample(drawable.texture, command:cmd, now:now, hot:thermal.rawValue >= 2)
+            let preview = o.mode == .scanner ? ScannerPreview(returns:state.scannerReturns,
+                camera:camera, range:o.captureLimit) : nil
+            engine.watch.sample(drawable.texture, command:cmd, now:now, hot:thermal.rawValue >= 2, scanner:preview)
         }
         cmd.present(drawable)
         cmd.addCompletedHandler { [slots] _ in slots.signal() }

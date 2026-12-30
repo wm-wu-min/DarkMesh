@@ -16,6 +16,7 @@ import MetalKit
             .persistentSystemOverlays(.hidden)
             .onChange(of: phase, initial: true) {
                 UIApplication.shared.isIdleTimerDisabled = phase == .active
+                WatchNetwork.shared.attach(engine.watch,active:phase == .active)
                 if phase != .inactive { engine.activate(phase == .active) }
             }
         }

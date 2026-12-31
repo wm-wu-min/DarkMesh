@@ -165,6 +165,7 @@ struct Lens {
 /// Runs instead of ARSession when the user explicitly selects depth-only tracking.
 final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     let session = AVCaptureSession()
+    private(set) var camera: AVCaptureDevice?
     let front: Bool
     init(front: Bool) { self.front = front; super.init() }
     var rejected: ((String) -> Void)?
@@ -182,6 +183,7 @@ final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
             }
             let input = try AVCaptureDeviceInput(device: device)
             try configure(input, device, queue)
+            camera = device
         }
         session.startRunning()
         if !session.isRunning { throw CaptureIssue.failed }

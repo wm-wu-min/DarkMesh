@@ -248,25 +248,36 @@ struct MemorySettings: View {
                     }.accessibilityLabel("保留时长").accessibilityValue(label)
                 }
             }
-            VStack(spacing:5) {
-                LabeledContent("每层点云容量",value:"\(amount) 万点")
-                Slider(value:budget,in:24...192,step:12) { editing in
-                    if !editing { commitBudget() }
-                }.accessibilityLabel("每层点云容量").accessibilityValue("\(amount) 万点")
-                ProgressView(value:min(1,Double(stats.memoryPoints)/Double(amount*10_000)))
-                HStack {
-                    Text("已用 \(stats.memoryPoints) 点")
-                    Spacer()
-                    Text(String(format:"体素 %.1f mm",stats.memorySpacing*1000))
-                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            if stats.memoryPoints > amount*10_000 {
-                Text("低于当前用量，下次写入将合并邻近点，细节无法自动恢复。").foregroundStyle(.orange)
-            } else if stats.capacityReached {
-                Text("新区域超出容量，请调高上限后补扫。").foregroundStyle(.orange)
+            Toggle("不限点数 · 内存不足时滚动清理",isOn:$model.options.dynamicCapacity)
+                .accessibilityIdentifier("dynamicBudget")
+            if model.options.dynamicCapacity {
+                LabeledContent("当前层",value:"\(stats.memoryPoints) 点")
+                LabeledContent("应用可用内存估计",value:"\(stats.availableMB) MB")
+                LabeledContent("累计回收",value:"\(stats.recycledPoints) 点")
+                Text("不受 192 万点限制。内存紧张时会清除最早采集的点及相关面，并释放对应撤销缓存。永久保留仅关闭计时，不能阻止内存回收。").font(.footnote).foregroundStyle(.orange)
+            } else {
+                VStack(spacing:5) {
+                    LabeledContent("每层点云容量",value:"\(amount) 万点")
+                    Slider(value:budget,in:24...192,step:12) { editing in
+                        if !editing { commitBudget() }
+                    }.accessibilityLabel("每层点云容量").accessibilityValue("\(amount) 万点")
+                    ProgressView(value:min(1,Double(stats.memoryPoints)/Double(amount*10_000)))
+                    HStack {
+                        Text("已用 \(stats.memoryPoints) 点")
+                        Spacer()
+                        Text(String(format:"体素 %.1f mm",stats.memorySpacing*1000))
+                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                if stats.memoryPoints > amount*10_000 {
+                    Text("低于当前用量，下次写入将合并邻近点，细节无法自动恢复。").foregroundStyle(.orange)
+                } else if stats.capacityReached {
+                    Text("新区域超出容量，请调高上限后补扫。").foregroundStyle(.orange)
+                }
             }
         } header: { Text("空间记忆") } footer: {
-            Text("永久保留让当前空间不按时间过期。达到容量时合并邻近点以保留整体范围，细节会减少。容量越高，占用内存越多。退出应用前需手动保存项目。")
+            Text(model.options.dynamicCapacity
+                 ? "每层仍受 Metal 缓冲区安全上限（700 万点或 2100 万面）约束，接近时也会滚动清理。系统仍可能终止应用。重要扫描请手动保存。"
+                 : "永久保留让当前空间不按时间过期。达到容量时合并邻近点以保留整体范围，细节会减少。容量越高，占用内存越多。退出应用前需手动保存项目。")
         }
         .onDisappear { commitBudget(); commitTime() }
         Section {
@@ -290,6 +301,7 @@ struct VisionSettings: View {
 
     var body: some View {
         Form {
+            NavigationLink("定位与极暗环境") { PositioningView(model:model) }
             MemorySettings(model:model)
             Section {
                 SourcePicker(options:$model.options)

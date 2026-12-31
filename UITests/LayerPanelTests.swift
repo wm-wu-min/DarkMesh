@@ -33,6 +33,16 @@ final class LayerPanelTests: XCTestCase {
         XCTAssertNotEqual(rescan.value as? String,original)
         toggle(rescan)
         let budget = app.sliders["每层点云容量"]
+        let rolling = app.switches["dynamicBudget"].firstMatch
+        XCTAssertTrue(rolling.waitForExistence(timeout:4))
+        if !budget.exists { toggle(rolling) }
+        XCTAssertTrue(budget.waitForExistence(timeout:4))
+        toggle(rolling)
+        XCTAssertTrue(budget.waitForNonExistence(timeout:4))
+        XCTAssertTrue(app.staticTexts["累计回收"].waitForExistence(timeout:4))
+        XCTAssertEqual(rescan.value as? String,original)
+        toggle(rolling)
+        XCTAssertTrue(budget.waitForExistence(timeout:4))
         let before = budget.value as? String
         budget.adjust(toNormalizedSliderPosition:before == "192 万点" ? 0.4 : 1)
         XCTAssertNotEqual(budget.value as? String,before)
@@ -40,6 +50,35 @@ final class LayerPanelTests: XCTestCase {
         XCTAssertTrue(duration.waitForExistence(timeout:3))
         XCTAssertEqual(duration.value as? String,time)
         toggle(permanent)
+    }
+
+    func testPositioningSettings() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let layers = app.buttons["openLayers"]
+        XCTAssertTrue(layers.waitForExistence(timeout:10))
+        layers.tap()
+        app.buttons["高级调节"].tap()
+        app.buttons["定位与极暗环境"].firstMatch.tap()
+        XCTAssertTrue(app.switches["主画面显示定位详情"].firstMatch.waitForExistence(timeout:5))
+        app.buttons["极暗自适应"].tap()
+        app.buttons["手动曝光"].tap()
+        for name in ["曝光时间","感光度"] {
+            let slider = app.sliders[name]
+            XCTAssertTrue(slider.waitForExistence(timeout:5))
+            let previous = slider.value as? String
+            slider.adjust(toNormalizedSliderPosition:0.6)
+            XCTAssertNotEqual(previous,slider.value as? String)
+            slider.adjust(toNormalizedSliderPosition:0.2)
+        }
+        app.buttons["系统自动"].tap()
+        XCTAssertTrue(app.sliders["曝光时间"].waitForNonExistence(timeout:5))
+        app.buttons["深度惯性"].tap()
+        XCTAssertTrue(app.switches["磁场辅助航向"].firstMatch.waitForExistence(timeout:5))
+        app.buttons["仅 ARKit"].tap()
+        XCTAssertTrue(app.switches["磁场辅助航向"].firstMatch.waitForNonExistence(timeout:5))
+        app.buttons["自动融合"].tap()
     }
 
     func testNightTuning() {

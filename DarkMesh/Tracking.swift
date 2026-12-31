@@ -2,6 +2,7 @@ import Foundation
 import simd
 #if os(iOS)
 import CoreMotion
+import CoreVideo
 #endif
 
 struct TrackingResult {
@@ -31,13 +32,29 @@ private final class Attitudes {
     private let queue = OperationQueue()
     private let manager = CMMotionManager()
     private let lock = NSLock()
-    private var history: [(Double, Q)] = []
+    private var history: [(Double, Q, V3)] = []
+    private var basis = Q(ix:0,iy:0,iz:0,r:1)
+    private var bridge: Q?
+    private var generation = 0
+    private(set) var corrected = false
 
-    func start() {
-        guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
+    func start(magnetic:Bool) {
+        guard manager.isDeviceMotionAvailable else { return }
+        let useMagnetic = magnetic && CMMotionManager.availableAttitudeReferenceFrames().contains(.xArbitraryCorrectedZVertical)
+        if manager.isDeviceMotionActive {
+            guard corrected != useMagnetic else { return }
+            manager.stopDeviceMotionUpdates()
+            lock.lock()
+            generation += 1
+            bridge = history.last?.1
+            history.removeAll()
+            lock.unlock()
+        }
+        corrected = useMagnetic
+        let token = generation
         queue.maxConcurrentOperationCount = 1
         manager.deviceMotionUpdateInterval = 0.01
-        manager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: queue) { [weak self] sample, _ in
+        manager.startDeviceMotionUpdates(using: useMagnetic ? .xArbitraryCorrectedZVertical : .xArbitraryZVertical, to: queue) { [weak self] sample, _ in
             guard let self, let sample else { return }
             // CMRotationMatrix maps the gravity reference to device coordinates.
             // Supply its rows as columns to invert the rotation.
@@ -53,8 +70,17 @@ private final class Attitudes {
             let cameraToDevice = Q(angle: -.pi / 2, axis: V3(0, 0, 1))
             let zUpToYUp = Q(angle: -.pi / 2, axis: V3(1, 0, 0))
             let attitude = zUpToYUp * Q(device) * cameraToDevice
+            let a = sample.userAcceleration
+            let acceleration = zUpToYUp.act(device * V3(Float(a.x),Float(a.y),Float(a.z))) * 9.80665
             self.lock.lock()
-            self.history.append((sample.timestamp, attitude))
+            guard self.generation == token else { self.lock.unlock(); return }
+            // A Core Motion restart chooses an arbitrary yaw. Preserve the
+            // old reference when the user toggles magnetic correction.
+            if let anchor = self.bridge {
+                self.basis = simd_normalize(anchor * attitude.inverse)
+                self.bridge = nil
+            }
+            self.history.append((sample.timestamp,self.basis * attitude,self.basis.act(acceleration)))
             if self.history.count > 50 { self.history.removeFirst(10) }
             self.lock.unlock()
         }
@@ -63,20 +89,24 @@ private final class Attitudes {
     func stop() {
         manager.stopDeviceMotionUpdates()
         lock.lock()
+        generation += 1
+        bridge = nil
+        basis = Q(ix:0,iy:0,iz:0,r:1)
         history.removeAll()
         lock.unlock()
     }
 
-    func at(_ t: Double) -> Q? {
+    func at(_ t: Double) -> (Q,V3)? {
         lock.lock()
         defer { lock.unlock() }
         guard let end = history.last, let start = history.first,
               t >= start.0 - 0.025, t <= end.0 + 0.04 else { return nil }
-        guard let i = history.lastIndex(where: { $0.0 <= t }) else { return start.1 }
-        if i + 1 == history.count { return end.1 }
-        let (t0, a) = history[i], (t1, b) = history[i+1]
+        guard let i = history.lastIndex(where: { $0.0 <= t }) else { return (start.1,start.2) }
+        if i + 1 == history.count { return (end.1,end.2) }
+        let (t0, a, u) = history[i], (t1, b, v) = history[i+1]
         guard t1 > t0, t1 - t0 < 0.08 else { return nil }
-        return simd_slerp(a, b, Float((t - t0) / (t1 - t0)))
+        let w = Float((t-t0)/(t1-t0))
+        return (simd_slerp(a,b,w),u+(v-u)*w)
     }
 }
 #endif
@@ -202,6 +232,10 @@ private struct Keyframe {
 final class Tracker {
     #if os(iOS)
     private let imu = Attitudes()
+    private var visual = VisualSeed()
+    private(set) var usedVisual = false
+    var magneticActive:Bool { imu.corrected }
+    func configureMotion(_ magnetic:Bool) { imu.start(magnetic:magnetic) }
     #endif
     private(set) var worldFromAR: simd_float4x4?
     private var pose = matrix_identity_float4x4
@@ -214,18 +248,25 @@ final class Tracker {
     private var pendingAR: M4?
     private var pendingCount = 0
 
-    func start() {
+    private var velocity = V3.zero
+    private var lastEstimate:Double?
+    private var goodStreak = 0
+    var canRelock:Bool { lastGood != nil && worldFromIMU != nil && lastAttitude != nil }
+
+    func start(magnetic:Bool = true) {
         #if os(iOS)
-        imu.start()
+        imu.start(magnetic:magnetic)
         #endif
     }
 
     func stop() {
         #if os(iOS)
         imu.stop()
+        visual = VisualSeed()
         #endif
         // A restarted xArbitraryZVertical reference has a new yaw. Only a
         // known AR transform can re-establish that relation in an old world.
+        velocity = .zero; lastEstimate = nil; goodStreak = 0
         lastAttitude = nil
         worldFromIMU = nil
         if lastGood == nil { key = nil }
@@ -234,6 +275,7 @@ final class Tracker {
     func reset(worldFromAR: simd_float4x4? = nil) {
         self.worldFromAR = worldFromAR
         pose = matrix_identity_float4x4
+        velocity = .zero; lastEstimate = nil; goodStreak = 0
         lastAttitude = nil
         worldFromIMU = nil
         key = nil
@@ -244,26 +286,89 @@ final class Tracker {
         pendingCount = 0
     }
 
-    func update(grid: DepthGrid, arPose: simd_float4x4?, timestamp: Double, front: Bool = false) -> TrackingResult {
-        #if os(iOS)
-        // The front optical axis points out of the display. Flip the rear
-        // basis about the sensor's horizontal axis for unmirrored frames.
-        let attitude = imu.at(timestamp).map { front ? $0 * Q(angle:.pi,axis:[1,0,0]) : $0 }
-        #else
-        let attitude: Q? = nil
-        #endif
-        return estimate(grid: grid, arPose: arPose, timestamp: timestamp, attitude: attitude)
+    #if os(iOS)
+    func update(grid:DepthGrid,arPose:simd_float4x4?,timestamp:Double,front:Bool,
+                image:CVPixelBuffer?,settings:NavigationSettings) -> TrackingResult {
+        let motion = imu.at(timestamp)
+        let attitude = motion.map { front ? $0.0 * Q(angle:.pi,axis:[1,0,0]) : $0.0 }
+        var measured:V3?
+        if let attitude, let image, settings.useLuma, !front, settings.policy != .visual {
+            measured = visual.update(image:image, grid:grid, attitude:attitude, time:timestamp)
+        } else { visual = VisualSeed() }
+        usedVisual = measured != nil && lastGood != nil && lastGood == lastEstimate && arPose == nil
+        return estimate(grid:grid,arPose:arPose,timestamp:timestamp,attitude:attitude,
+                        settings:settings,acceleration:motion?.1,visualDelta:measured)
+    }
+    #endif
+
+    // Only a verified map registration may install a new geometric keyframe.
+    func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf) {
+        pose = recovered
+        worldFromIMU = Q(pose)*attitude.inverse
+        worldFromAR = nil
+        key = Keyframe(grid:grid,pose:pose,time:timestamp)
+        history.removeAll()
+        velocity = .zero; lastGood = timestamp; goodStreak = 0
+        pendingAR = nil; pendingCount = 0
     }
 
-    // Kept distinct from the hardware reader for deterministic regression tests.
-    func estimate(grid: DepthGrid, arPose: simd_float4x4?, timestamp: Double, attitude: simd_quatf?) -> TrackingResult {
+    // Keep propagation strictly short. A prediction is only an ICP seed,
+    // never sufficient by itself to publish a position or change a map.
+    private func prior(dt:Float, motion:V3?, visual:V3?, settings:NavigationSettings) -> V3 {
+        guard dt > 0, dt <= 0.12, let alignment = worldFromIMU else { return .zero }
+        var delta = V3.zero
+        if settings.acceleration, let motion, simd_length_squared(motion) < 144 {
+            delta = velocity * dt + alignment.act(motion) * (0.5*dt*dt)
+        }
+        if settings.useLuma, lastGood == lastEstimate, let visual, simd_length(visual) < min(0.10,dt*2+0.01) {
+            let displacement = alignment.act(visual)
+            if simd_distance(displacement,delta)<0.06 { delta += (displacement-delta)*0.72 }
+        }
+        let length = simd_length(delta)
+        return length > 0.09 ? delta*(0.09/length) : delta
+    }
+
+    func estimate(grid:DepthGrid,arPose:simd_float4x4?,timestamp:Double,attitude:simd_quatf?,
+                  settings:NavigationSettings = NavigationSettings(),
+                  acceleration:SIMD3<Float>? = nil,visualDelta:SIMD3<Float>? = nil) -> TrackingResult {
+        let before = translation(pose)
+        let dt = Float(timestamp - (lastGood ?? timestamp))
+        let guess = prior(dt:dt,motion:acceleration,visual:visualDelta,settings:settings)
+        // A previously bound AR world can restore the basis after a restart.
+        // In geometry mode no subsequent visual poses drive the solution.
+        let restoreBasis = worldFromAR != nil && worldFromIMU == nil
+        var result = solve(grid:grid,arPose:settings.policy == .geometry && !restoreBasis ? nil : arPose,
+                           timestamp:timestamp,attitude:attitude,guess:guess,settings:settings)
+        lastEstimate = timestamp
+        if result.reliable {
+            if settings.policy == .geometry, let arPose {
+                worldFromAR = result.pose * arPose.inverse
+            }
+            if dt > 0.001 && dt < 0.12 {
+                let v = (translation(result.pose)-before)/dt
+                velocity = simd_length(v) < 2.8 ? velocity*0.6 + v*0.4 : .zero
+            } else { velocity = .zero }
+            goodStreak = min(goodStreak+1,4)
+            if settings.strict && goodStreak<3 {
+                result.reliable = false
+                result.label = "连续核验中"
+            }
+        } else {
+            goodStreak = 0
+            if dt > 0.12 { velocity = .zero }
+        }
+        return result
+    }
+
+    private func solve(grid:DepthGrid, arPose:M4?, timestamp:Double,attitude:Q?,
+                       guess:V3, settings:NavigationSettings) -> TrackingResult {
         lastAttitude = attitude
         let dt = Float(max(0, timestamp - (lastGood ?? timestamp)))
         let step = min(0.35, 0.045 + dt * 2.8)
         let previous = translation(pose)
         if let arPose, worldFromAR != nil || lastGood == nil {
-            let alignment = worldFromAR ?? matrix_identity_float4x4
-            let candidate = alignment * arPose
+            var alignment = worldFromAR ?? matrix_identity_float4x4
+            var candidate = alignment * arPose
             // Drop an isolated AR jump. Sustained, internally coherent normal
             // tracking can still recover after true ARKit relocalization.
             if lastGood != nil && (simd_distance(previous, translation(candidate)) > step ||
@@ -278,6 +383,16 @@ final class Tracker {
                 pendingAR = candidate
                 if pendingCount < 5 {
                     return TrackingResult(pose: pose, reliable: false, quality: 0.2, label: "重定位中")
+                }
+                // After a dark interval a stable AR transform may still be
+                // in a different frame. Prefer simultaneous depth evidence.
+                if settings.policy != .visual, let key, let attitude, let worldFromIMU,
+                   let match = key.match(grid,rotation:worldFromIMU*attitude,guess:previous+guess,maxStep:min(step,0.15)),
+                   match.1 >= max(0.52,settings.minimumScore) {
+                    candidate = rigid(worldFromIMU*attitude,match.0)
+                    alignment = candidate*arPose.inverse
+                } else if settings.strict && settings.policy != .visual {
+                    return TrackingResult(pose:pose,reliable:false,quality:0.2,label:"跳变 · 等待匹配")
                 }
                 history.removeAll()
             }
@@ -294,6 +409,9 @@ final class Tracker {
         }
         pendingCount = 0
         pendingAR = nil
+        if settings.policy == .visual && !(arPose != nil && worldFromAR == nil && lastGood != nil) {
+            return TrackingResult(pose:pose,reliable:false,quality:0,label:"等待视觉定位")
+        }
         if lastGood == nil, worldFromAR != nil {
             return TrackingResult(pose: pose, reliable: false, quality: 0, label: "等待重定位")
         }
@@ -314,10 +432,10 @@ final class Tracker {
         }
         let rotation = worldFromIMU * attitude
         let predicted = rigid(rotation, previous)
-        var result = key.match(grid, rotation: rotation, guess: previous, maxStep: lastGood == nil ? 0.15 : step)
+        var result = key.match(grid, rotation: rotation, guess: previous + guess, maxStep: lastGood == nil ? 0.15 : step)
         // Local loop closure only. Avoid distant look-alike surfaces by
         // requiring proximity, similar orientation and high overlap.
-        if timestamp - lastRecovery > 0.4 {
+        if settings.localHistory && timestamp - lastRecovery > 0.4 {
             lastRecovery = timestamp
             let near = history.first {
                 timestamp - $0.time > 2 &&
@@ -333,11 +451,15 @@ final class Tracker {
             // Preserve rotational response, but never integrate this pose.
             return TrackingResult(pose: predicted, reliable: false, quality: 0.2, label: "仅姿态 · 定位弱")
         }
+        let minimum = settings.strict ? max(0.56,settings.minimumScore) : settings.minimumScore
+        guard confidence >= minimum, simd_distance(previous,location) <= step else {
+            return TrackingResult(pose:predicted,reliable:false,quality:confidence,label:"匹配弱 · 暂停写图")
+        }
         pose = rigid(rotation, location)
         lastGood = timestamp
         if simd_distance(translation(key.pose), location) > 0.09 ||
             simd_angleBetween(Q(key.pose), rotation) > 0.19 || confidence < 0.46 {
-            if timestamp - (history.last?.time ?? -.infinity) > 0.5 {
+            if settings.localHistory && timestamp - (history.last?.time ?? -.infinity) > 0.5 {
                 history.append(key)
                 if history.count > 10 { history.removeFirst() }
             }

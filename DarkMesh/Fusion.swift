@@ -1,9 +1,22 @@
 import Foundation
 import simd
 
+// Full vertex IDs, independent of winding. Packing three IDs into UInt64
+// aliases unrelated faces once a layer crosses 2^21 vertices.
+struct FaceKey: Hashable {
+    private let low: UInt32, mid: UInt32, high: UInt32
+    @inline(__always) init(_ a:UInt32,_ b:UInt32,_ c:UInt32) {
+        low = min(a,b,c)
+        high = max(a,b,c)
+        mid = a ^ b ^ c ^ low ^ high
+    }
+}
+
 /// All operations, including snapshots, are serialized by the capture queue.
 final class Fusion {
-    static let pointLimit = Options.maxPoints
+    // Structural limit only. Both the 32-byte sample buffer and the UInt32
+    // index buffer must fit individually within 256 MiB.
+    static let pointLimit = 7_000_000
     static let indexLimit = pointLimit * 9
     private(set) var voxel: Float
     private var baseVoxel: Float
@@ -72,7 +85,7 @@ final class Fusion {
     }
 
     private func reindex() {
-        lookup.removeAll(keepingCapacity: true)
+        lookup.removeAll(keepingCapacity: count > 0)
         lookup.reserveCapacity(count)
         cursor = 0
         oldest = .infinity
@@ -128,11 +141,44 @@ final class Fusion {
         }
     }
 
-    // Sorted vertex triples fit in 63 bits at the largest selectable budget.
-    @inline(__always) private func faceKey(_ a:UInt32,_ b:UInt32,_ c:UInt32) -> UInt64 {
-        let low = min(a,b,c), high = max(a,b,c)
-        let mid = a ^ b ^ c ^ low ^ high
-        return UInt64(low) | (UInt64(mid) << 21) | (UInt64(high) << 42)
+    // Samples are appended in acquisition order. A revisit updates time but
+    // must not move a sample ahead of the other scan regions in the FIFO.
+    // Drop the expensive index and undo references before allocating compact
+    // buffers. Never interrupt an active hold, even when releasing the lot.
+    @discardableResult func evictOldest(_ number: Int) -> Int {
+        let removed = min(number,count)
+        guard removed > 0 else { return 0 }
+        checkpoint = nil
+        lookup = [:]
+        capacityReached = false
+        if removed == count {
+            mesh = Geometry()
+            weights = []
+            misses = []
+            voxel = baseVoxel
+        } else {
+            mesh.samples = Array(mesh.samples.dropFirst(removed))
+            weights = Array(weights.dropFirst(removed))
+            misses = Array(misses.dropFirst(removed))
+            // Prefix removal maps i to i - removed. A count pass avoids
+            // retaining old face capacity or growing a temporary index array.
+            let first = UInt32(removed)
+            let indices = mesh.indices
+            var size = 0
+            for i in stride(from:0,to:indices.count,by:3) {
+                if min(indices[i],indices[i+1],indices[i+2]) >= first { size += 3 }
+            }
+            var faces = [UInt32]()
+            faces.reserveCapacity(size)
+            for i in stride(from:0,to:indices.count,by:3) {
+                let a = indices[i], b = indices[i+1], c = indices[i+2]
+                if min(a,b,c) < first { continue }
+                faces.append(a-first); faces.append(b-first); faces.append(c-first)
+            }
+            mesh.indices = faces
+        }
+        reindex()
+        return removed
     }
 
     // Doubling the cell width nests all previous cells inside new cells.
@@ -165,7 +211,7 @@ final class Fusion {
                 kept.append(weights[i])
             }
         }
-        var seen = Set<UInt64>()
+        var seen = Set<FaceKey>()
         for i in stride(from:0,to:mesh.indices.count,by:3) {
             let ia = Int(mesh.indices[i]), ib = Int(mesh.indices[i+1]), ic = Int(mesh.indices[i+2])
             let a = ids[ia], b = ids[ib], c = ids[ic]
@@ -173,7 +219,7 @@ final class Fusion {
             let p = mesh.samples[ia].position, q = out.samples[Int(a)].position
             let old = simd_cross(mesh.samples[ib].position-p,mesh.samples[ic].position-p)
             let new = simd_cross(out.samples[Int(b)].position-q,out.samples[Int(c)].position-q)
-            guard simd_dot(old,new) > 0, seen.insert(faceKey(a,b,c)).inserted else { continue }
+            guard simd_dot(old,new) > 0, seen.insert(FaceKey(a,b,c)).inserted else { continue }
             out.indices.append(a); out.indices.append(b); out.indices.append(c)
         }
         mesh = out
@@ -251,8 +297,8 @@ final class Fusion {
 
         // Keep measured connectivity only. Avoid stacking a new surface on
         // every revisit. Within this frame deduplicate triangles collapsed
-        // onto the same three voxels (indices fit in 21 bits).
-        var added = Set<UInt64>()
+        // onto the same three voxels.
+        var added = Set<FaceKey>()
         for i in stride(from: 0, to: grid.triangles.count, by: 3) {
             if mesh.indices.count >= limit*9 { capacityReached = true; break }
             let a = remap[Int(grid.triangles[i])]
@@ -260,8 +306,7 @@ final class Fusion {
             let c = remap[Int(grid.triangles[i+2])]
             let high = max(a, b, c)
             guard high != .max, high >= initial, a != b, b != c, a != c else { continue }
-            let code = faceKey(a,b,c)
-            guard added.insert(code).inserted else { continue }
+            guard added.insert(FaceKey(a,b,c)).inserted else { continue }
             mesh.indices.append(a)
             mesh.indices.append(b)
             mesh.indices.append(c)

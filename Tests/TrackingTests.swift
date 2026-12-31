@@ -81,6 +81,46 @@ enum TrackingTests {
             precondition(frame.reliable)
             precondition(simd_distance(frame.pose.columns.3, SIMD4(p,1)) < 0.015)
         }
+        let originVector = SIMD4<Float>(0,0,0,1)
+        var nav = NavigationSettings()
+        nav.policy = .geometry
+        func step(_ grid:DepthGrid, _ ar:simd_float4x4? = nil) -> TrackingResult {
+            time += 1.0/30
+            return t.estimate(grid:grid,arPose:ar,timestamp:time,attitude:identity,settings:nav,
+                              acceleration:V(1,0,0),visualDelta:V(0.001,0,0))
+        }
+        t.reset()
+        precondition(!step(wall,ar).reliable && !step(wall,ar).reliable)
+        t.reset()
+        precondition(!step(corner,ar).reliable)
+        let geometric = step(corner,ar)
+        precondition(geometric.reliable && simd_distance(geometric.pose[3],originVector) < 0.005)
+        nav.policy = .visual
+        precondition(!step(corner).reliable)
+        nav.policy = .hybrid
+        nav.strict = true
+        t.reset()
+        let origin = matrix_identity_float4x4
+        precondition(!step(corner,origin).reliable && !step(corner,origin).reliable)
+        precondition(step(corner,origin).reliable)
+        for _ in 0..<4 { precondition(!step(corner,ar).reliable) }
+        let rejoined = step(corner,ar)
+        precondition(!rejoined.reliable && simd_distance(rejoined.pose[3],originVector) < 0.005)
+        precondition(!step(corner,ar).reliable && step(corner,ar).reliable)
+        nav.strict = false
+        var recovered = origin
+        recovered[3] = SIMD4(0.2,0.1,0.3,1)
+        t.relock(grid:corner,pose:recovered,timestamp:time,attitude:identity)
+        let checked = step(corner)
+        precondition(checked.reliable && simd_distance(checked.pose[3],recovered[3]) < 0.005)
+        let old = try! JSONDecoder().decode(Options.self,from:JSONEncoder().encode(Options()))
+        precondition(!old.dynamicCapacity && !old.navigation.usesGPS)
+        var custom = old
+        custom.dynamicCapacity = true
+        custom.navigation.environment = .outdoor
+        custom.navigation.strict = true
+        let decoded = try! JSONDecoder().decode(Options.self,from:JSONEncoder().encode(custom))
+        precondition(decoded.dynamicCapacity && decoded.navigation.usesGPS && decoded.navigation.strict)
         print("Tracking checks passed")
     }
 }

@@ -1,5 +1,5 @@
 // Standalone macOS test executable, outside the application target.
-// xcrun swiftc -O DarkMesh/{Types,Fusion,Archive}.swift Tests/FusionTests.swift -o /tmp/fusion-tests && /tmp/fusion-tests
+// xcrun swiftc -O DarkMesh/{Types,ExposureControl,Fusion,MemoryPressure,Archive}.swift Tests/FusionTests.swift -o /tmp/fusion-tests && /tmp/fusion-tests
 import Foundation
 import simd
 
@@ -25,6 +25,8 @@ enum FusionTests {
     static func main() throws {
         try rescan()
         try largeSpace()
+        try pressure()
+        rollingCapture()
         try preferences()
         let fusion = Fusion(), frame = grid(1)
         fusion.integrate(frame, pose: identity, time: 5, range: 0.5)
@@ -195,6 +197,96 @@ enum FusionTests {
         bounded.clear()
         precondition(bounded.voxel == 0.025 && bounded.count == 0)
         print("PASS hard capacity preserves prior regions, budget growth, explicit expiry and clear")
+    }
+
+    static func pressure() throws {
+        let f = Fusion()
+        let patch = DepthGrid(width:2,height:2,
+            points:[[0,0,-1],[0.101,0,-1],[0,0.1,-1],[0.101,0.1,-1]],
+            triangles:[0,1,2,1,3,2])
+        func insert(_ points:[SIMD3<Float>], _ stamp:Float) {
+            f.integrate(DepthGrid(width:points.count,height:1,points:points,triangles:[]),
+                        pose:identity,time:stamp,range:3,policy:.accumulate)
+        }
+        f.integrate(patch,pose:identity,time:1,range:3)
+        insert([patch.points[1]],2)
+        insert([patch.points[0]],3) // The oldest acquired voxel now has the newest timestamp.
+        f.beginScan()
+        let before = f.geometry()
+        precondition(f.evictOldest(-1) == 0 && f.evictOldest(0) == 0 && f.canUndo)
+        precondition(f.evictOldest(1) == 1 && !f.canUndo)
+        precondition(before.samples.count == 4 && before.indices.count == 6)
+        precondition(f.geometry().samples.map(\.time) == [2,1,1])
+        precondition(f.geometry().indices == [0,2,1])
+        f.beginScan() // Pressure release cannot start a second checkpoint during a hold.
+        precondition(!f.canUndo)
+        insert([[0.11,0,-1]],4)
+        precondition(f.count == 3 && abs(f.geometry().samples[0].position.x-0.104) < 0.00001)
+        f.endScan()
+        f.beginScan()
+        precondition(f.canUndo)
+        precondition(f.evictOldest(Int.max) == 3 && f.count == 0 && !f.canUndo)
+        f.endScan()
+        f.integrate(patch,pose:identity,time:5,range:3)
+        precondition(f.count == 4 && f.geometry().indices == patch.triangles)
+        print("PASS FIFO recovery, incident faces, weighted fusion, active hold and undo invalidation")
+
+        precondition(Fusion.pointLimit*MemoryLayout<Sample>.stride < 256*1024*1024)
+        precondition(Fusion.indexLimit*4 < 256*1024*1024)
+        let hi:UInt32 = 1 << 21
+        // The original bit-packed key collapsed the first two faces.
+        let keys: Set = [FaceKey(0,hi+1,hi+2), FaceKey(hi,hi+1,hi+2), FaceKey(hi+1,hi,hi+2)]
+        precondition(keys.count == 2)
+        let n = Int(hi)+3
+        let indices:[UInt32] = [0,hi+1,hi+2,hi,hi+1,hi+2]
+        let large = Geometry(samples:Array(repeating:Sample(position:[0,0,-1],time:4),count:n),indices:indices)
+        let fm = FileManager.default
+        let url = try ProjectStore.save(name:"Extended",geometry:large,path:[],world:nil,directory:fm.temporaryDirectory)
+        defer { try? fm.removeItem(at:url) }
+        let copy = try ProjectStore.load(url)
+        precondition(copy.geometry.indices == indices && copy.geometry.samples.count == n)
+        print("PASS DKM1 beyond 2^21 points, full-width face identities and buffer bounds")
+
+        let sample = Sample(position:[0,0,-1],time:0)
+        let many = Geometry(samples:Array(repeating:sample,count:100_000))
+        let files = try ProjectStore.export(geometry:many,path:[])
+        defer { try? fm.removeItem(at:files[0].deletingLastPathComponent()) }
+        let ply = try Data(contentsOf:files[0])
+        let header = ply.range(of:Data("end_header\n".utf8))!
+        precondition(ply.count == header.upperBound + many.samples.count*12)
+        let obj = try String(contentsOf:files[1],encoding:.utf8)
+        precondition(obj.hasSuffix("p 100000\n") && obj.split(separator:"\n").count == 200_002)
+        print("PASS chunked mesh and cloud export across buffer boundaries")
+    }
+
+    static func rollingCapture() {
+        let patch = grid(0.6,side:128)
+        let layer = Fusion()
+        var pressure = MemoryPressure()
+        func add(_ index:Int) {
+            var pose = identity
+            pose[3].x = Float(index%16)*6
+            pose[3].z = Float(index/16)*6
+            layer.integrate(patch,pose:pose,time:Float(index),range:4,policy:.accumulate)
+        }
+        for frame in 0..<132 { add(frame) }
+        let count = layer.count, size = patch.points.count
+        precondition(count == size*132 && count > (1<<21))
+        precondition(layer.geometry().indices.count == 132*patch.triangles.count)
+        add(0)
+        layer.beginScan()
+        let removal = pressure.removal(enabled:true,points:count,indices:layer.geometry().indices.count,
+                                      incoming:size,maxPoints:Fusion.pointLimit,
+                                      available:560*MemoryPressure.mb,warning:false,now:133)
+        precondition(removal == 33*size && layer.evictOldest(removal) == removal)
+        precondition(!layer.canUndo && layer.geometry().samples.first?.time == 33)
+        add(132)
+        layer.endScan()
+        let remainder = layer.geometry()
+        precondition(layer.count == 100*size && remainder.samples.last?.time == 132)
+        precondition(remainder.indices.count == 100*patch.triangles.count)
+        precondition(remainder.indices.max() == UInt32(layer.count-1))
+        print("PASS rolling capture \(count) points, reclaimed \(removal), resumed at \(layer.count) with \(remainder.indices.count/3) faces")
     }
 
     static func preferences() throws {

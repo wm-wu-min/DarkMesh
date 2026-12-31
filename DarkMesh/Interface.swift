@@ -343,6 +343,12 @@ struct Interface: View {
             } else if o.front {
                 Text(String(format:"前置 TrueDepth · ≤ %.0f cm",o.nearLimit*100)).foregroundStyle(phosphor)
             } else if has(.sensor) { Text(s.sensor) }
+            if o.navigation.showDiagnostics && !s.singleFrame {
+                Text(s.trackingDetail)
+                Text(s.exposureStatus)
+                if o.navigation.matchMap { Text(s.matchStatus) }
+                if o.navigation.usesGPS { Text(s.gpsStatus) }
+            }
             if (s.space || s.walking) && !s.singleFrame {
                 Text(s.walking ? "自由漫游 · 虚拟视角" : s.autoAligning ? "自动匹配 · 请对准已扫区域" : s.needsAlignment ? "空间待对齐" : s.firstPerson ? "相机漫游" : "共享空间")
                     .foregroundStyle(s.needsAlignment ? amber : phosphor)
@@ -686,6 +692,7 @@ private struct ControlPanel: View {
     @ViewBuilder private var settings: some View {
         Section {
             NavigationLink("高级调节") { VisionSettings(model:model) }
+            NavigationLink("定位与极暗环境") { PositioningView(model:model) }
             NavigationLink("抬头显示") { hud }
             select("性能偏好", $model.options.quality)
             Picker("深度相机", selection: Binding(

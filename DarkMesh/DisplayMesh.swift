@@ -1,4 +1,7 @@
 import simd
+#if os(iOS)
+import os
+#endif
 
 /// Display only. Every surviving vertex is an original world-space sample.
 /// The target is soft: boundaries, creases, and sparse fragments take precedence.
@@ -7,7 +10,13 @@ enum DisplayMesh {
         guard fraction.isFinite, fraction > 0 else { return [] }
         guard fraction < 1 else { return mesh.indices }
         let n = mesh.samples.count
-        guard n > 2, n < 1 << 21 else { return mesh.indices }
+        guard n > 2, n <= Int(Int32.max), mesh.indices.count <= Int(Int32.max) else { return mesh.indices }
+        #if os(iOS) && !targetEnvironment(simulator)
+        // The full mesh already exists. Skip the optional simplification if
+        // its adjacency, deduplication and temporary face buffers do not fit.
+        let scratch = n*24 + mesh.indices.count*24
+        guard scratch + 96*1024*1024 < os_proc_available_memory() else { return mesh.indices }
+        #endif
         let points = mesh.samples.map(\.position)
         var faces = unique(mesh.indices, count:n)
         let goal = max(1,Int((Float(faces.count/3)*fraction).rounded()))
@@ -126,16 +135,13 @@ enum DisplayMesh {
     }
 
     private static func unique(_ faces:[UInt32], count:Int) -> [UInt32] {
-        var result = [UInt32](), seen = Set<UInt64>()
+        var result = [UInt32](), seen = Set<FaceKey>()
         result.reserveCapacity(faces.count)
         seen.reserveCapacity(faces.count/3)
         for i in stride(from:0,to:faces.count-2,by:3) {
             let a = faces[i], b = faces[i+1], c = faces[i+2]
-            let lo = min(a,b,c), hi = max(a,b,c)
-            guard hi < count, a != b, b != c, c != a else { continue }
-            let mid = a ^ b ^ c ^ lo ^ hi
-            let key = UInt64(lo) | (UInt64(mid)<<21) | (UInt64(hi)<<42)
-            if seen.insert(key).inserted {
+            guard max(a,b,c) < count, a != b, b != c, c != a else { continue }
+            if seen.insert(FaceKey(a,b,c)).inserted {
                 result.append(a); result.append(b); result.append(c)
             }
         }

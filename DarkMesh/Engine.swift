@@ -2,6 +2,7 @@ import ARKit
 import AVFoundation
 import Combine
 import UIKit
+import os
 
 // Capture, tracker, map edits and commands share one writer. Metal consumes an
 // immutable copy outside this queue and never waits for registration or I/O.
@@ -13,6 +14,18 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private let lock = NSLock(), startTime = CACurrentMediaTime()
     private var latest: SceneState?
     private var subscription: AnyCancellable?
+    private let exposure = ExposureControl()
+    private var arCamera: AVCaptureDevice?
+    private let outdoor = OutdoorAid()
+    private var gpsOffset = SIMD3<Float>.zero
+    private var visualState = "视觉初始化"
+    private var mapCheck = MapRelock()
+    private var mapJob: UUID?
+    private var lastMatch = -Double.infinity
+    private var memory = MemoryPressure()
+    private var lastSpaceRead = -Double.infinity
+    private var warningSubscription: AnyCancellable?
+    private var budget: Int { o.dynamicCapacity ? Fusion.pointLimit : o.pointBudget }
     private var direct: DirectCapture?
     var usingDirect: Bool { direct != nil }
     private var attemptedFallback = false
@@ -55,6 +68,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var guide = ReturnGuide()
     private var lastOverlap: Double = 0
     private var routeAnchors: [ARAnchor] = []
+    private var routeOrigins: [UUID:simd_float4x4] = [:]
     private var correction = RouteCorrection()
     private var lastCorrection: Double = 0
     let tracker = Tracker()
@@ -69,6 +83,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     override init() {
         super.init()
+        warningSubscription = NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in
+                self?.worker.async { [weak self] in
+                    guard let self else { return }
+                    self.trimForCapture(self.fusion,incoming:0,warning:true)
+                }
+            }
         if let stored = UserDefaults.standard.data(forKey:"options"),
            var options = try? JSONDecoder().decode(Options.self,from:stored) {
             if options.mode != .night { options.style = options.tuning.nightStyle }
@@ -113,7 +134,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         snapshot.revision = displayRevision
         stats.memoryPoints = scene.memory.samples.count
         stats.memorySpacing = stats.singleFrame ? 0.003 : fusion.voxel
-        stats.capacityReached = !stats.singleFrame && fusion.capacityReached && fusion.count >= o.pointBudget
+        stats.capacityReached = !stats.singleFrame && fusion.capacityReached && (fusion.count >= budget || scene.memory.indices.count >= budget*9)
         stats.modelFaces = scene.memory.indices.count/3
         stats.renderedFaces = snapshot.memory.indices.count/3
         stats.liveFaces = snapshot.live.indices.count/3
@@ -149,6 +170,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             let now = CACurrentMediaTime()
             if running && now-max(lastUsable,startStamp) > 2.5 && !usingDirect && !attemptedFallback {
                 attemptedFallback = true
+                exposure.reset(); arCamera = nil
                 session.pause()
                 invalidate("正在切换深度源")
                 startStamp = now
@@ -158,7 +180,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) budget=\(o.pointBudget) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
             }
             publish()
@@ -173,6 +195,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func invalidate(_ label: String) {
+        cancelRelock()
         localReliable = false; trackingEpoch += 1
         stats.tracking = label; stats.reliable = false; stats.quality = 0
         stats.guideBearing = nil
@@ -187,8 +210,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func stop(keepingMotion: Bool = false) {
-        let lostLocalReference = usingDirect && tracker.worldFromAR == nil
+        let lostLocalReference = (usingDirect || tracker.canRelock) && tracker.worldFromAR == nil
         running = false
+        exposure.reset(); arCamera = nil
+        outdoor.setEnabled(false)
         session.pause()
         direct?.session.stopRunning()
         direct = nil
@@ -235,7 +260,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         }
         startStamp = CACurrentMediaTime()
         running = true
-        tracker.start()
+        tracker.start(magnetic:o.navigation.magnetic)
+        outdoor.setEnabled(o.navigation.usesGPS && !o.front)
         attemptedFallback = false
         if o.directDepth {
             startDirect()
@@ -246,12 +272,14 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             config.frameSemantics = .sceneDepth
             config.environmentTexturing = .none
             config.initialWorldMap = initialMap
+            arCamera = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera
             session.run(config, options: initialMap == nil ? [] : [.resetTracking,.removeExistingAnchors])
             initialMap = nil
         }
         publish(force:true)
     }
     private func startDirect() {
+        exposure.reset(); arCamera = nil
         stats.sensor = o.front ? "TrueDepth · 前置" : o.directDepth ? "LiDAR · IMU" : "LiDAR · 自动直连"
         let capture = DirectCapture(front:o.front)
         capture.rejected = { [weak self,weak capture] reason in
@@ -298,30 +326,52 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
     func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard running, !usingDirect, session === self.session, let depth = frame.sceneDepth else { return }
+        guard running, !usingDirect, session === self.session else { return }
         let camera = frame.camera
         var pose: simd_float4x4?
-        if case .normal = camera.trackingState { pose = camera.transform }
+        switch camera.trackingState {
+        case .normal: pose = camera.transform; visualState = "ARKit 视觉惯性正常"
+        case .notAvailable: visualState = "ARKit 暂不可用"
+        case .limited(let reason):
+            switch reason {
+            case .insufficientFeatures: visualState = "视觉特征不足"
+            case .excessiveMotion: visualState = "移动过快"
+            case .initializing: visualState = "视觉初始化"
+            case .relocalizing: visualState = "视觉重定位中"
+            @unknown default: visualState = "视觉受限"
+            }
+        }
+        if arCamera == nil { arCamera = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera }
+        guard let depth = frame.sceneDepth else {
+            let nav = o.navigation
+            stats.exposureStatus = exposure.update(device:arCamera,profile:nav.exposure,
+                milliseconds:nav.milliseconds,iso:nav.iso,ar:true,timestamp:CACurrentMediaTime())
+            stats.trackingDetail = visualState + " · 未收到深度"
+            return
+        }
         receive(depth.depthMap,depth.confidenceMap,Lens(camera.intrinsics,camera.imageResolution),
                 frame.timestamp,frame.capturedImage,pose)
-        if let pose, scene.reliable, o.record, let original = tracker.worldFromAR,
+        if let pose, scene.reliable, o.navigation.policy != .geometry, o.record, let original = tracker.worldFromAR,
            !scene.path.isEmpty, frame.timestamp-lastCorrection > 1 {
             let alignment = spaceFromLocal * original
             lastCorrection = frame.timestamp
             let index = scene.path.count-1
             if index > (correction.controls.last?.index ?? -16)+12 {
                 if routeAnchors.count == 96 {
-                    session.remove(anchor:routeAnchors.removeFirst())
+                    let removed = routeAnchors.removeFirst()
+                    routeOrigins[removed.identifier] = nil
+                    session.remove(anchor:removed)
                     correction.controls.removeFirst()
                 }
                 let anchor = ARAnchor(name:"DarkMesh.route",transform:pose)
                 session.add(anchor:anchor)
                 routeAnchors.append(anchor)
+                routeOrigins[anchor.identifier] = alignment
                 correction.controls.append(.init(index:index,original:(alignment*pose)[3].xyz))
             }
             var estimates = [UUID:SIMD3<Float>]()
             for anchor in frame.anchors where anchor.name == "DarkMesh.route" {
-                estimates[anchor.identifier] = (alignment * anchor.transform)[3].xyz
+                estimates[anchor.identifier] = ((routeOrigins[anchor.identifier] ?? alignment) * anchor.transform)[3].xyz
             }
             let locations = routeAnchors.map { estimates[$0.identifier] }
             if correction.apply(locations,to:&scene.path) { recalculateDistance() }
@@ -346,16 +396,41 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                                       stepSupport:o.mode == .night && tuning.steps && !o.front)
         let validCount = grid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) }
         if validCount > 0 { lastUsable = now }
-        let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front)
+        var nav = o.navigation
+        if usingDirect && nav.policy == .visual { nav.policy = .hybrid }
+        stats.exposureStatus = exposure.update(device:usingDirect ? direct?.camera : arCamera,
+            profile:nav.exposure,milliseconds:nav.milliseconds,iso:nav.iso,ar:!usingDirect,timestamp:now)
+        let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front,
+                                    image:usingDirect && !hot ? image : nil,settings:nav)
+        let cameraInfo = usingDirect ? (o.front ? "前置深度" : "后置直连") :
+            (nav.policy == .geometry ? "已忽略视觉位姿" : visualState)
+        stats.trackingDetail = cameraInfo + (validCount < 50 ? " · 深度不足" : result.reliable ? "" : " · 暂停写图")
+        stats.motionStatus = tracker.lastAttitude == nil ? "等待姿态" :
+            (tracker.magneticActive ? "姿态＋磁校正" : "姿态") + (tracker.usedVisual ? " · 灰度匹配" : "")
+        if now-lastSpaceRead > 0.5 {
+            stats.availableMB = Int(os_proc_available_memory())/MemoryPressure.mb
+            lastSpaceRead = now
+        }
         scene.lens = lens
         scene.timestamp = now
         if localReliable && !result.reliable { trackingEpoch += 1 }
         localReliable = result.reliable
         localPose = result.pose
+        let offset = outdoor.correction(position:localPose[3].xyz,
+            reliable:localReliable && !readOnly && !stats.singleFrame && !stats.walking,
+            maxAccuracy:nav.accuracy,time:now)
+        if nav.usesGPS && !o.front && localReliable && !readOnly {
+            spaceFromLocal[3] += spaceFromLocal * SIMD4(offset-gpsOffset,0)
+        }
+        gpsOffset = offset
+        stats.gpsStatus = o.front ? "前置不启用室外辅助" : outdoor.status
         scene.pose = readOnly ? localPose : spaceFromLocal * localPose
         scene.reliable = localReliable && !readOnly
         if scene.reliable, let attitude = tracker.lastAttitude {
             motionReference = MotionReference(pose:scene.pose,attitude:attitude)
+        }
+        if nav.matchMap && nav.policy != .visual && !readOnly && validCount >= 96 {
+            checkMap(grid,sourceTime:timestamp,now:now,hot:hot)
         }
         if stats.autoAligning && readOnly && localReliable && validCount >= 80 {
             tryRegistration(grid, now:now, hot:hot)
@@ -405,9 +480,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             let canUpdate = !spaceActive || modelOnly || (tuning.source == .blend && tuning.sharedRefresh)
             if proposal == nil && canUpdate && scene.reliable && (o.memory || modelOnly) && now-lastFusion >= interval {
                 lastFusion = now
+                trimForCapture(fusion,incoming:grid.points.count)
                 fusion.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit,
                                  policy:o.updateNightObjects ? .passive : .accumulate,
-                                 weightLimit:Int(tuning.weight),confirmations:Int(tuning.confirmations),budget:o.pointBudget)
+                                 weightLimit:Int(tuning.weight),confirmations:Int(tuning.confirmations),budget:budget)
                 refresh(continuous:true)
             }
             stats.count = spaceActive || modelOnly ? fusion.count : validCount
@@ -424,6 +500,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func refresh(continuous: Bool = false) {
+        if !continuous { cancelRelock() }
         scene.memory = fusion.geometry()
         scene.revision += 1
         stats.count = fusion.count
@@ -487,8 +564,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     private func capture(_ grid: DepthGrid,_ now: Double) {
         scene.scanView = scene.pose.inverse
+        trimForCapture(scans,incoming:grid.points.count)
         scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.captureLimit,
-                        policy: o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight),budget:o.pointBudget)
+                        policy: o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight),budget:budget)
         scanTime = now
         lastOverlap = 0
         refresh(continuous:true)
@@ -515,6 +593,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         guide = ReturnGuide()
         updateGuide()
         for anchor in routeAnchors { session.remove(anchor:anchor) }
+        routeOrigins.removeAll()
         routeAnchors.removeAll()
         correction = RouteCorrection()
         scene.path = []
@@ -534,6 +613,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.singleFrame = false; stats.space = false; stats.walking = false
         detail = nil; proposal = nil
         spaceFromLocal = matrix_identity_float4x4
+        outdoor.reset(); gpsOffset = .zero
+        stats.recycledPoints = 0
         manual = o.mode == .scanner
         scans = Fusion(closeUp:o.front); passive = Fusion(closeUp:o.front)
         scene.marks = []; stats.ruler = ""
@@ -547,6 +628,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func apply(_ value: Options) {
         let old = o
         scene.options = value
+        if old.navigation != value.navigation || old.mode != value.mode { cancelRelock() }
+        if running && old.navigation.magnetic != value.navigation.magnetic {
+            tracker.configureMotion(value.navigation.magnetic)
+        }
+        outdoor.setEnabled(running && value.navigation.usesGPS && !value.front)
         if old.showsLive != value.showsLive || old.mode != value.mode {
             stabilizer = StableDepth()
             scene.live = Geometry()
@@ -706,6 +792,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             // simultaneous geometric alignment when visual tracking returns.
             if usingDirect && !o.directDepth {
                 running = false
+                exposure.reset()
                 direct?.session.stopRunning()
                 direct = nil
                 invalidate("恢复 ARKit")
@@ -781,7 +868,8 @@ extension Engine {
         if let pose = view.pose, !readOnly {
             scans.retainFineDetail()
             scans.beginScan()
-            scans.integrate(view.grid,pose:pose,time:seconds(CACurrentMediaTime()),range:view.range,policy:.accumulate,budget:o.pointBudget)
+            trimForCapture(scans,incoming:view.grid.points.count)
+            scans.integrate(view.grid,pose:pose,time:seconds(CACurrentMediaTime()),range:view.range,policy:.accumulate,budget:budget)
             scans.endScan()
             if view.epoch != trackingEpoch && o.directDepth {
                 readOnly = true
@@ -837,6 +925,7 @@ extension Engine {
         session = ARSession()
         initialMap = nil
         tracker.reset()
+        routeOrigins.removeAll()
         routeAnchors.removeAll()
         correction = RouteCorrection()
         lastCorrection = 0
@@ -845,6 +934,7 @@ extension Engine {
         stats.guideBearing = nil; stats.guideText = ""
         stats.ruler = ""; scene.marks = []
         spaceFromLocal = matrix_identity_float4x4
+        outdoor.reset(); gpsOffset = .zero
         scene.options.source = source
         scene.options.mode = .night
         if scene.options.tuning.source == .model { scene.options.tuning.source = .blend }
@@ -873,12 +963,13 @@ extension Engine {
         lastAttempt = now
         attempts += 1
         let id = UUID(), epoch = trackingEpoch, version = generation
-        let pose = localPose, guess = seed.seed(attitude), range = o.captureLimit
+        let pose = localPose, guess = seed.seed(attitude), range = o.captureLimit, front = o.front
         let map = scans.geometry().samples
         registrationJob = id
         registration.async { [self] in
-            let match = AutoRegistration.match(grid:grid, range:range,
-                                                reference:map.map(\.position), seed:guess)
+            let match = map.count > 500_000
+                ? MapRelock.match(grid:grid, range:range, samples:map, seed:guess, front:front)
+                : AutoRegistration.match(grid:grid, range:range, reference:map.map(\.position), seed:guess)
             worker.async { [self] in
                 guard registrationJob == id else { return }
                 registrationJob = nil
@@ -927,7 +1018,8 @@ extension Engine {
         if !manual { swap(&scans,&passive) }
         if o.front { scans.retainFineDetail() }
         scans.beginScan()
-        scans.integrate(frozen.grid,pose:transform,time:seconds(CACurrentMediaTime()),range:frozen.range,policy:.accumulate,budget:o.pointBudget)
+        trimForCapture(scans,incoming:frozen.grid.points.count)
+        scans.integrate(frozen.grid,pose:transform,time:seconds(CACurrentMediaTime()),range:frozen.range,policy:.accumulate,budget:budget)
         scans.endScan()
         // Bind the *frozen* local pose, not the pose at confirmation time.
         // After any tracking gap the matched frame is still valid by itself.
@@ -942,6 +1034,7 @@ extension Engine {
         }
         breakPath = true
         for anchor in routeAnchors { session.remove(anchor:anchor) }
+        routeOrigins.removeAll()
         routeAnchors.removeAll()
         correction = RouteCorrection()
         scene.marks = []; stats.ruler = ""
@@ -949,5 +1042,95 @@ extension Engine {
         scene.firstPerson = scene.reliable
         notice(readOnly ? "已加入对齐帧 · 跟踪中断，实时续扫需再次对齐" :
             String(format:"已对齐 · 误差 %.1f cm · 重合 %.0f%%",rms*100,overlap*100))
+    }
+}
+
+extension Engine {
+    private func cancelRelock() {
+        mapCheck = MapRelock()
+        mapJob = nil
+        lastMatch = -.infinity
+        stats.matchStatus = o.navigation.matchMap ? "等待历史地图" : "历史匹配关闭"
+    }
+
+    /// Test the latest measured depth against the accumulated map off the
+    /// capture queue. Never apply an answer from a prior layer or camera.
+    private func checkMap(_ grid:DepthGrid,sourceTime:Double,now:Double,hot:Bool) {
+        let weak = !localReliable
+        guard mapJob == nil, proposal == nil, !stats.singleFrame, !stats.walking,
+              o.mode != .map || scene.firstPerson, fusion.count >= 300,
+              now-lastMatch > (hot ? 1.4 : weak ? 0.36 : 0.75),
+              !weak || tracker.canRelock, let attitude = tracker.lastAttitude,
+              stats.availableMB > 192 else { return }
+        let token = UUID(), epoch = trackingEpoch, layer = fusion
+        let seed = scene.pose, front = o.front, limit = o.captureLimit
+        let reference = scene.memory.samples
+        mapJob = token
+        lastMatch = now
+        registration.async { [self] in
+            let match = MapRelock.match(grid:grid,range:limit,samples:reference,seed:seed,front:front)
+            worker.async { [self] in
+                guard token == mapJob else { return }
+                mapJob = nil
+                guard running, !readOnly, trackingEpoch == epoch, layer === fusion,
+                      proposal == nil, !stats.walking, !stats.singleFrame,
+                      localReliable != weak, o.captureLimit == limit,
+                      CACurrentMediaTime()-now < 0.32 else {
+                    mapCheck = MapRelock()
+                    return
+                }
+                guard let shift = mapCheck.verify(match,seed:seed,time:now,front:front,recovering:weak),
+                      let match else {
+                    stats.matchStatus = match == nil ? "未匹配到可靠重叠" : "核验历史重叠"
+                    return
+                }
+                if weak {
+                    // Rebase on the verified frozen observation. A fresh depth
+                    // fit is still required before a shutter or route write.
+                    guard let current = tracker.lastAttitude,
+                          abs(simd_dot(current.vector,attitude.vector)) > 0.998 else { return }
+                    tracker.relock(grid:grid,pose:spaceFromLocal.inverse*match.pose,
+                                   timestamp:sourceTime,attitude:attitude)
+                    trackingEpoch += 1
+                    stats.matchStatus = "已找回旧区域 · 等待下一帧"
+                } else {
+                    let distance = simd_length(shift)
+                    let limit:Float = front ? 0.003 : 0.012
+                    if distance > (front ? 0.0015 : 0.005) {
+                        let gain = min(o.navigation.mapStrength,limit/distance)
+                        spaceFromLocal[3] += SIMD4(shift*gain,0)
+                    }
+                    stats.matchStatus = String(format:"历史重合 %.0f%% · 残差 %.1f mm",match.overlap*100,match.rms*1000)
+                }
+            }
+        }
+    }
+
+    private func trimForCapture(_ layer:Fusion,incoming:Int,warning:Bool = false) {
+        guard o.dynamicCapacity else { return }
+        let available = Int(os_proc_available_memory())
+        let now = CACurrentMediaTime()
+        let amount = memory.removal(enabled:true,points:layer.count,indices:layer.geometry().indices.count,
+            incoming:incoming,maxPoints:Fusion.pointLimit,available:available,warning:warning,now:now)
+        guard amount > 0 || warning else { return }
+        cancelRelock()
+        let visible = layer === fusion && !stats.singleFrame
+        if visible {
+            lock.lock(); latest = nil; lock.unlock()
+            displayEpoch += 1; displayMesh = nil
+            scene.memory = Geometry()
+        }
+        var freed = layer.evictOldest(amount)
+        if warning {
+            let other = layer === scans ? passive : scans
+            freed += other.evictOldest((other.count+1)/2)
+        }
+        if visible {
+            scene.memory = layer.geometry()
+            scene.revision += 1; displayRevision += 1
+        }
+        guard freed > 0 else { return }
+        stats.recycledPoints += freed
+        notice("内存回收 · 已清理最早的 \(freed) 点")
     }
 }

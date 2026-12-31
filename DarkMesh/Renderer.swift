@@ -168,6 +168,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let showLive = o.showsLive && current && t.liveOpacity > 0 && !state.live.samples.isEmpty
         let showModel = o.showsModel && (orbit || (state.reliable && current)) &&
             t.modelOpacity > 0 && !state.memory.samples.isEmpty
+        if !o.showsModel || state.memory.samples.isEmpty || (!showModel && memory.revision != state.revision) {
+            memory = GPUShape()
+        }
+        if !o.showsLive { live = GPUShape() }
         let count = (showLive ? 1 : 0) + (showModel ? 1 : 0)
         let w = drawable.texture.width, h = drawable.texture.height
         if let first = layers.first, first.color.width != w || first.color.height != h { layers.removeAll() }

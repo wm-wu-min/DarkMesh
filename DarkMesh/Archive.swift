@@ -1,5 +1,8 @@
 import Foundation
 import simd
+#if os(iOS)
+import os
+#endif
 
 /// DarkMesh v1. Little-endian, metres, right-handed, Y up. No Swift struct
 /// padding on disk. World data is the optional opaque ARWorldMap archive.
@@ -9,13 +12,20 @@ struct ProjectStore {
     private static let maxPath = 500_000
 
     private enum Issue: LocalizedError {
-        case invalid, size
+        case invalid, size, memory
         var errorDescription: String? {
             switch self {
             case .invalid: return "项目格式错误、版本不兼容或文件已损坏。"
             case .size: return "项目超出本机安全加载范围。"
+            case .memory: return "当前可用内存不足，请释放内存后重试。"
             }
         }
+    }
+
+    private static func checkMemory(_ bytes: Int) throws {
+        #if os(iOS) && !targetEnvironment(simulator)
+        guard bytes + 128*1024*1024 < os_proc_available_memory() else { throw Issue.memory }
+        #endif
     }
 
     private static func folder() throws -> URL {
@@ -50,7 +60,9 @@ struct ProjectStore {
         let prefix = String(base.unicodeScalars.prefix(42))
         let filename = "\(prefix.isEmpty ? "DarkMesh" : prefix) \(date.string(from: Date())) \(UUID().uuidString.prefix(5)).darkmesh"
         let url = try (directory ?? folder()).appendingPathComponent(filename)
-        var data = Data(capacity: 20 + n*16 + m*4 + path.count*12 + w)
+        let size = 20 + n*16 + m*4 + path.count*12 + w
+        try checkMemory(size)
+        var data = Data(capacity: size)
         for value in [magic, UInt32(n), UInt32(m), UInt32(path.count), UInt32(w)] { data.write32(value) }
         for s in geometry.samples { data.writePoint(s.position); data.write32(s.time.bitPattern) }
         for i in geometry.indices { data.write32(i) }
@@ -64,6 +76,8 @@ struct ProjectStore {
         let attrs = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard attrs.isRegularFile == true, let size = attrs.fileSize, size >= 20 else { throw Issue.invalid }
         guard size <= maxWorld + Fusion.pointLimit*16 + Fusion.indexLimit*4 + maxPath*12 + 20 else { throw Issue.size }
+        // mappedIfSafe may still fall back to reading the entire file.
+        try checkMemory(size)
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard data.count >= 20 else { throw Issue.invalid }
         return try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
@@ -78,6 +92,11 @@ struct ProjectStore {
             let n = Int(read()), m = Int(read()), k = Int(read()), w = Int(read())
             guard n <= Fusion.pointLimit, m <= Fusion.indexLimit, k <= maxPath, w <= maxWorld,
                   m % 3 == 0, bytes.count == 20 + n*16 + m*4 + k*12 + w else { throw Issue.invalid }
+            // Check again with the validated header before reserving arrays.
+            // Allow for CPU/GPU geometry, voxel lookup, path and ARWorldMap
+            // decoding while the old active project is still resident.
+            let geometryBytes = n * MemoryLayout<Sample>.stride + m*4
+            try checkMemory(geometryBytes*2 + n*48 + k*32 + w*3)
             var geometry = Geometry()
             var path = [SIMD3<Float>]()
             geometry.samples.reserveCapacity(n)
@@ -111,9 +130,29 @@ struct ProjectStore {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("DarkMesh-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var complete = false
+        defer { if !complete { try? fm.removeItem(at:dir) } }
         let ply = dir.appendingPathComponent("DarkMesh.ply")
         let obj = dir.appendingPathComponent("DarkMesh.obj")
         let csv = dir.appendingPathComponent("Path.csv")
+        // Files stay private to this unique directory until all writes finish.
+        // Stream in chunks so a large OBJ doesn't require a second map-sized
+        // allocation (and another copy when converting the text to UTF-8).
+        let chunk = 1 << 20
+        func output(_ url:URL) throws -> FileHandle {
+            try Data().write(to:url)
+            return try FileHandle(forWritingTo:url)
+        }
+        let plyFile = try output(ply)
+        defer { try? plyFile.close() }
+        let objFile = try output(obj)
+        defer { try? objFile.close() }
+        let csvFile = try output(csv)
+        defer { try? csvFile.close() }
+        func flush(_ text:inout String, to file:FileHandle) throws {
+            try file.write(contentsOf:Data(text.utf8))
+            text.removeAll(keepingCapacity:true)
+        }
         let header = """
         ply
         format binary_little_endian 1.0
@@ -131,23 +170,34 @@ struct ProjectStore {
             let p = sample.position
             cloud.writePoint(p)
             model += "v \(p.x) \(p.y) \(p.z)\n"
+            if cloud.count >= chunk {
+                try plyFile.write(contentsOf:cloud)
+                cloud.removeAll(keepingCapacity:true)
+            }
+            if model.utf8.count >= chunk { try flush(&model,to:objFile) }
         }
+        try plyFile.write(contentsOf:cloud)
         let faces = geometry.indices
         for i in stride(from: 0, to: faces.count, by: 3) {
             model += "f \(faces[i]+1) \(faces[i+1]+1) \(faces[i+2]+1)\n"
+            if model.utf8.count >= chunk { try flush(&model,to:objFile) }
         }
         if faces.isEmpty {
-            for i in geometry.samples.indices { model += "p \(i+1)\n" }
+            for i in geometry.samples.indices {
+                model += "p \(i+1)\n"
+                if model.utf8.count >= chunk { try flush(&model,to:objFile) }
+            }
         }
+        try flush(&model,to:objFile)
         var track = "index,segment,x_m,y_m,z_m\n"
         var section = 0
         for (i, p) in path.enumerated() {
             guard simd_length_squared(p).isFinite else { section += 1; continue }
             track += "\(i),\(section),\(p.x),\(p.y),\(p.z)\n"
+            if track.utf8.count >= chunk { try flush(&track,to:csvFile) }
         }
-        try cloud.write(to: ply, options: .atomic)
-        try model.write(to: obj, atomically: true, encoding: .utf8)
-        try track.write(to: csv, atomically: true, encoding: .utf8)
+        try flush(&track,to:csvFile)
+        complete = true
         return [ply, obj, csv]
     }
 }

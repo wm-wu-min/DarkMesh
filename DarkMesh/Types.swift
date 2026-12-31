@@ -68,7 +68,39 @@ struct Tuning: Codable, Equatable {
     var mapStyle: Style?
 }
 
+enum TrackingScene: String, Codable, CaseIterable {
+    case indoor = "室内", outdoor = "室外"
+}
+enum TrackingPolicy: String, Codable, CaseIterable {
+    case hybrid = "自动融合", geometry = "深度惯性", visual = "仅 ARKit"
+}
+struct NavigationSettings: Codable, Equatable {
+    var environment = TrackingScene.indoor
+    var policy = TrackingPolicy.hybrid
+    var acceleration = true, magnetic = true
+    var localHistory = true, matchMap = true, useLuma = true
+    var strict = false
+    var minimumScore:Float = 0.40
+    var mapStrength:Float = 0.35
+    var gps = true, accuracy:Float = 5
+    var exposure = ExposureProfile.system
+    var milliseconds:Float = 16, iso:Float = 1200
+    var showDiagnostics = false
+    var usesGPS:Bool { environment == .outdoor && gps }
+}
 struct Options: Codable, Equatable {
+    private var localization: NavigationSettings?
+    var navigation: NavigationSettings {
+        get { localization ?? NavigationSettings() }
+        set { localization = newValue }
+    }
+    private var rolling: Bool?
+    var dynamicCapacity:Bool {
+        get { rolling ?? false }
+        set { rolling = newValue }
+    }
+
+
     // Older preferences have no tuning block. Keep the previous history choice.
     private var adjustments: Tuning?
     var tuning: Tuning {
@@ -173,6 +205,9 @@ struct Stats {
     var space = false, needsAlignment = false, walking = false
     var autoAligning = false
     var spacePoints = 0, canPromoteMap = false
+    var exposureStatus = "等待测光", gpsStatus = "未启用", trackingDetail = "等待传感器"
+    var motionStatus = "等待姿态", matchStatus = "等待历史地图"
+    var availableMB = 0, recycledPoints = 0
     var memoryPoints = 0, memorySpacing: Float = 0
     var capacityReached = false
     var modelFaces = 0, renderedFaces = 0, liveFaces = 0

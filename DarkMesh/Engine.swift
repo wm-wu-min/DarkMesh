@@ -111,6 +111,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         var snapshot = scene
         if let displayMesh { snapshot.memory = displayMesh }
         snapshot.revision = displayRevision
+        stats.memoryPoints = scene.memory.samples.count
+        stats.memorySpacing = stats.singleFrame ? 0.003 : fusion.voxel
+        stats.capacityReached = !stats.singleFrame && fusion.capacityReached && fusion.count >= o.pointBudget
         stats.modelFaces = scene.memory.indices.count/3
         stats.renderedFaces = snapshot.memory.indices.count/3
         stats.liveFaces = snapshot.live.indices.count/3
@@ -155,7 +158,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) budget=\(o.pointBudget) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
             }
             publish()
@@ -403,7 +406,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             if proposal == nil && canUpdate && scene.reliable && (o.memory || modelOnly) && now-lastFusion >= interval {
                 lastFusion = now
                 fusion.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit,
-                                 weightLimit:Int(tuning.weight),confirmations:Int(tuning.confirmations))
+                                 policy:o.updateNightObjects ? .passive : .accumulate,
+                                 weightLimit:Int(tuning.weight),confirmations:Int(tuning.confirmations),budget:o.pointBudget)
                 refresh(continuous:true)
             }
             stats.count = spaceActive || modelOnly ? fusion.count : validCount
@@ -484,7 +488,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func capture(_ grid: DepthGrid,_ now: Double) {
         scene.scanView = scene.pose.inverse
         scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.captureLimit,
-                        policy: o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight))
+                        policy: o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight),budget:o.pointBudget)
         scanTime = now
         lastOverlap = 0
         refresh(continuous:true)
@@ -730,10 +734,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 }
 
 extension Engine {
-    func restoreProject(_ geometry: Geometry, path: [SIMD3<Float>]) {
+    func restoreProject(_ geometry: Geometry, path: [SIMD3<Float>], spacing:Float?) {
         stats.space = true
         manual = true
-        scans.restore(geometry)
+        scans.restore(geometry,spacing:spacing)
         scene.path = path
         recalculateDistance()
         refresh()
@@ -777,7 +781,7 @@ extension Engine {
         if let pose = view.pose, !readOnly {
             scans.retainFineDetail()
             scans.beginScan()
-            scans.integrate(view.grid,pose:pose,time:seconds(CACurrentMediaTime()),range:view.range,policy:.accumulate)
+            scans.integrate(view.grid,pose:pose,time:seconds(CACurrentMediaTime()),range:view.range,policy:.accumulate,budget:o.pointBudget)
             scans.endScan()
             if view.epoch != trackingEpoch && o.directDepth {
                 readOnly = true
@@ -923,7 +927,7 @@ extension Engine {
         if !manual { swap(&scans,&passive) }
         if o.front { scans.retainFineDetail() }
         scans.beginScan()
-        scans.integrate(frozen.grid,pose:transform,time:seconds(CACurrentMediaTime()),range:frozen.range,policy:.accumulate)
+        scans.integrate(frozen.grid,pose:transform,time:seconds(CACurrentMediaTime()),range:frozen.range,policy:.accumulate,budget:o.pointBudget)
         scans.endScan()
         // Bind the *frozen* local pose, not the pose at confirmation time.
         // After any tracking gap the matched frame is still valid by itself.

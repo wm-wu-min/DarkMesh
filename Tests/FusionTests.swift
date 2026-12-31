@@ -24,6 +24,7 @@ enum FusionTests {
 
     static func main() throws {
         try rescan()
+        try largeSpace()
         try preferences()
         let fusion = Fusion(), frame = grid(1)
         fusion.integrate(frame, pose: identity, time: 5, range: 0.5)
@@ -118,6 +119,82 @@ enum FusionTests {
         f.integrate(wall,pose:pose,time:2,range:3,policy:.rescan)
         precondition(oldPoints() == 3)
         print("PASS single rescan, accumulation, faces, undo, missing returns, occlusion, camera motion and large maps")
+    }
+
+    static func largeSpace() throws {
+        var settings = Options()
+        precondition(settings.permanent && settings.pointBudget == 960_000)
+        settings.retention = 7200
+        settings.permanent = true
+        precondition(settings.retention == 0 && settings.updateMovedObjects && settings.updateNightObjects)
+        settings.updateMovedObjects = false
+        settings.pointBudget = 1_920_000
+        var restored = try JSONDecoder().decode(Options.self,from:JSONEncoder().encode(settings))
+        precondition(restored.permanent && !restored.updateMovedObjects && restored.updateNightObjects)
+        restored.permanent = false
+        precondition(restored.retention == 7200 && restored.pointBudget == 1_920_000)
+        restored.updateNightObjects = false
+        restored.updateMovedObjects = true
+        restored.permanent = true
+        precondition(restored.updateMovedObjects && !restored.updateNightObjects)
+        print("PASS permanent memory and independent active/night rescan policies")
+
+        // Each real application path still receives only hardware frames.
+        // Here 18 translated test patches exceed the old 240k limit.
+        let frame = grid(0.6,side:128)
+        var pose = identity
+        let layer = Fusion()
+        func add(_ x:Int,_ limit:Int) {
+            pose.columns.3.x = Float(x)*6
+            layer.integrate(frame,pose:pose,time:Float(x*3600),range:4,policy:.accumulate,budget:limit)
+        }
+        for i in 0..<18 { add(i,960_000) }
+        let full = layer.geometry()
+        precondition(full.samples.count > 240_000 && layer.voxel == 0.025)
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:dir) }
+        let url = try ProjectStore.save(name:"Large",geometry:full,path:[],world:nil,directory:dir)
+        let copy = try ProjectStore.load(url).geometry
+        precondition(copy.samples.count == full.samples.count && copy.indices == full.indices)
+        layer.beginScan()
+        add(18,240_000)
+        layer.endScan()
+        let merged = layer.geometry()
+        precondition(layer.count <= 240_000 && layer.voxel > 0.025 && !layer.capacityReached)
+        let rooms = Set(merged.samples.map { Int(($0.position.x/6).rounded()) })
+        precondition(rooms == Set(0...18))
+        var surfaced = Set<Int>()
+        for i in stride(from:0,to:merged.indices.count,by:3) {
+            let ids = merged.indices[i..<(i+3)]
+            let x = ids.map { Int((merged.samples[Int($0)].position.x/6).rounded()) }
+            precondition(x[0] == x[1] && x[1] == x[2])
+            surfaced.insert(x[0])
+        }
+        precondition(surfaced == rooms)
+        let reloaded = Fusion()
+        reloaded.restore(merged,spacing:layer.voxel)
+        precondition(reloaded.voxel == layer.voxel && reloaded.count == layer.count)
+        layer.undo()
+        precondition(layer.voxel == 0.025 && layer.count == full.samples.count)
+        precondition(layer.geometry().indices == full.indices)
+        print("PASS large archive, coarsening, 19 disconnected regions, faces and undo · \(full.samples.count) -> \(merged.samples.count)")
+
+        let bounded = Fusion()
+        let one = DepthGrid(width:1,height:1,points:[[0,0,-1]],triangles:[])
+        for i in 0..<4 {
+            pose.columns.3.x = Float(i)
+            bounded.integrate(one,pose:pose,time:Float(i),range:3,policy:.accumulate,budget:3)
+        }
+        precondition(bounded.capacityReached && bounded.geometry().samples.map(\.position.x) == [0,1,2])
+        bounded.integrate(one,pose:pose,time:5,range:3,policy:.accumulate,budget:4)
+        precondition(!bounded.capacityReached && bounded.count == 4)
+        bounded.expire(before:2)
+        precondition(bounded.count == 2)
+        bounded.clear()
+        precondition(bounded.voxel == 0.025 && bounded.count == 0)
+        print("PASS hard capacity preserves prior regions, budget growth, explicit expiry and clear")
     }
 
     static func preferences() throws {

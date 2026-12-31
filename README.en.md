@@ -56,7 +56,7 @@ If WatchConnectivity is unavailable, the watch tries a local Wi-Fi connection. K
 
 ARKit supplies scene depth and world tracking. If depth drops out, DarkMesh can attempt direct LiDAR capture. A motion-constrained point-to-plane registration step estimates translation when visual tracking is limited. Single planes, low overlap and fast motion can make that estimate ambiguous. The app suspends map and path writes for unreliable poses. It does not guarantee drift-free tracking in total darkness.
 
-Each layer is bounded to 240,000 points and 720,000 faces. The oldest data may be evicted. Exported surfaces preserve gaps in the measurements. Projects can reveal private layouts, paths and visual features. Review [SECURITY.md](SECURITY.md) before sharing.
+Use **高级调节 → 空间记忆** to set a per-layer budget of 240,000–1,920,000 points (default 960,000). **永久保留** disables timed expiration for the current session. Alternatively choose 30 seconds to 24 hours. Active rescans and Night Vision have independent switches for removing displaced objects. At capacity, neighboring voxels merge to preserve spatial coverage at lower detail. At the final limit new areas may require more capacity and another scan. Save manually before closing the app. Exported surfaces preserve gaps in the measurements. Projects can reveal private layouts, paths and visual features. Review [SECURITY.md](SECURITY.md) before sharing.
 
 ## Verification
 

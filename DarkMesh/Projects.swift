@@ -3,6 +3,7 @@ import ARKit
 private struct Mapping: Codable {
     var archive: Data?
     var columns: [SIMD4<Float>] = []
+    var spacing: Float?
     var detailed: Bool?
     var front: Bool?
     init(map: ARWorldMap?, transform: simd_float4x4?, detailed: Bool, front: Bool) {
@@ -47,12 +48,14 @@ extension Engine {
             }
         case let .save(name):
             let transform = tracker.worldFromAR.map { spaceFromLocal * $0 }
+            let spacing = stats.singleFrame ? 0.003 : fusion.voxel
             let detail = stats.singleFrame || fusion.detailed
             let front = o.front
             let save: (ARWorldMap?) -> Void = { [self] map in
                 io.async { [self] in
                     do {
-                        let metadata = Mapping(map:map, transform:transform,detailed:detail,front:front)
+                        var metadata = Mapping(map:map, transform:transform,detailed:detail,front:front)
+                        metadata.spacing = spacing
                         let encoder = PropertyListEncoder()
                         encoder.outputFormat = .binary
                         let data = try encoder.encode(metadata)
@@ -82,7 +85,7 @@ extension Engine {
                         var g = stored.geometry
                         let time = seconds(CACurrentMediaTime())-4
                         for i in g.samples.indices { g.samples[i].time += time }
-                        restoreProject(g, path:stored.path)
+                        restoreProject(g, path:stored.path,spacing:metadata?.spacing)
                         if let (map,matrix) = mapping {
                             initialMap = map
                             tracker.reset(worldFromAR:matrix)

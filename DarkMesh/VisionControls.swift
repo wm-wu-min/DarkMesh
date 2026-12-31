@@ -207,6 +207,79 @@ struct LiveControls: View {
     }
 }
 
+struct MemorySettings: View {
+    @ObservedObject var model: Dashboard
+    @State private var pendingBudget: Double?
+    @State private var pendingTime: Double?
+
+    private var budget: Binding<Double> {
+        Binding(get: { pendingBudget ?? Double(model.options.pointBudget) / 10_000 },
+                set: { pendingBudget = $0 })
+    }
+    private var duration: Binding<Double> {
+        Binding(get: { pendingTime ?? Double(Options.durations.firstIndex(of:model.options.retention) ?? 5) },
+                set: { pendingTime = $0 })
+    }
+    private func commitBudget() {
+        if let pendingBudget {
+            model.options.pointBudget = Int(pendingBudget.rounded())*10_000
+            self.pendingBudget = nil
+        }
+    }
+    private func commitTime() {
+        if let pendingTime {
+            model.options.retention = Options.durations[Int(pendingTime.rounded())]
+            self.pendingTime = nil
+        }
+    }
+
+    var body: some View {
+        let amount = Int(budget.wrappedValue.rounded())
+        let stats = model.stats
+        Section {
+            Toggle("永久保留",isOn:$model.options.permanent)
+                .accessibilityIdentifier("permanentMemory")
+            if !model.options.permanent {
+                let label = Options.durationLabel(Options.durations[Int(duration.wrappedValue.rounded())])
+                VStack {
+                    LabeledContent("保留时长",value:label)
+                    Slider(value:duration,in:1...Double(Options.durations.count-1),step:1) { editing in
+                        if !editing { commitTime() }
+                    }.accessibilityLabel("保留时长").accessibilityValue(label)
+                }
+            }
+            VStack(spacing:5) {
+                LabeledContent("每层点云容量",value:"\(amount) 万点")
+                Slider(value:budget,in:24...192,step:12) { editing in
+                    if !editing { commitBudget() }
+                }.accessibilityLabel("每层点云容量").accessibilityValue("\(amount) 万点")
+                ProgressView(value:min(1,Double(stats.memoryPoints)/Double(amount*10_000)))
+                HStack {
+                    Text("已用 \(stats.memoryPoints) 点")
+                    Spacer()
+                    Text(String(format:"体素 %.1f mm",stats.memorySpacing*1000))
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            if stats.memoryPoints > amount*10_000 {
+                Text("低于当前用量，下次写入将合并邻近点，细节无法自动恢复。").foregroundStyle(.orange)
+            } else if stats.capacityReached {
+                Text("新区域超出容量，请调高上限后补扫。").foregroundStyle(.orange)
+            }
+        } header: { Text("空间记忆") } footer: {
+            Text("永久保留让当前空间不按时间过期。达到容量时合并邻近点以保留整体范围，细节会减少。容量越高，占用内存越多。退出应用前需手动保存项目。")
+        }
+        .onDisappear { commitBudget(); commitTime() }
+        Section {
+            Toggle("复扫更新旧物体",isOn:$model.options.updateMovedObjects)
+                .accessibilityIdentifier("rescanChanges")
+            Toggle("夜视更新旧物体",isOn:$model.options.updateNightObjects)
+            TuneSlider(options:$model.options,item:.misses).disabled(!model.options.updateNightObjects)
+        } header: { Text("场景变化") } footer: {
+            Text("与保留时长无关。复扫时，新的深度能确认物体已移走才会清理旧位置。夜视需要多次确认。关闭对应开关可同时保留新旧位置。")
+        }
+    }
+}
+
 struct VisionSettings: View {
     @ObservedObject var model: Dashboard
     @State private var reset = false
@@ -217,6 +290,7 @@ struct VisionSettings: View {
 
     var body: some View {
         Form {
+            MemorySettings(model:model)
             Section {
                 SourcePicker(options:$model.options)
                 sliders([.live,.model,.liveGain,.modelGain,.balance,.seam])
@@ -257,10 +331,10 @@ struct VisionSettings: View {
                 Text("面数是显示目标，保留轮廓时可能高于设定，原始模型不变。点云模式不简化三角面。采样细节和连线阈值会影响后续建图。防抖只影响实时显示。置信度仅在 ARKit 提供置信图时生效。")
             }
             Section {
-                sliders([.fusion,.weight,.misses])
+                sliders([.fusion,.weight])
                 Toggle("混合夜视更新共享空间",isOn:$model.options.tuning.sharedRefresh)
             } header: { Text("空间融合") } footer: {
-                Text("权重越大，老位置越稳定，跟随变化越慢。确认次数用于夜视移除腾空物体。共享空间默认由主动扫描更新，开启后混合夜视也会写入。")
+                Text("权重越大，老位置越稳定，跟随变化越慢。共享空间默认由主动扫描更新，开启后混合夜视也会写入。")
             }
             Section {
                 Toggle("手机扫描时实时取景",isOn:$model.options.tuning.scannerPreview)

@@ -53,6 +53,8 @@ DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR
 
 **Apple Watch 取景** · 可选的 watchOS 10+ 配套应用会显示手机实际渲染的点云、线框、实景混合或地图。两端打开 DarkMesh，保持手机应用在前台。在手表轻点画面切换裁切和完整视野，用快门遥控前置精扫或补扫。扫描模式中，即使尚未按快门，手表也显示当前深度，手机继续按主动扫描规则绘制。优先使用系统配对通道，失联时自动尝试已授权的同一 Wi-Fi 连接。[安装和取景](docs/guide.zh-CN.md#apple-watch-取景)
 
+**大空间扫描** · 在「设置 → 高级调节 → 空间记忆」打开「永久保留」，或用滑块选择 30 秒至 24 小时。每层点云容量默认 96 万点，可调至 24–192 万点。容量紧张时合并邻近点，保留空间范围、降低细节。达到最终上限会提示补扫。永久保留只取消定时清理，复扫和夜视仍按各自的开关更新移动物体。重开应用前需要手动保存。[使用说明](docs/guide.zh-CN.md#大空间与记忆保留)
+
 **复扫更新旧物体** · 在「扫描 → 图层」或「设置 → 主动扫描」切换，默认开启。打开时，如果新视角在旧物体位置测到更远的表面且相邻深度一致，移除已腾空位置的旧点和相连三角面。关闭时，新扫描叠加到已有地图。两者均受记忆时限和容量限制。遮挡、缺失深度和视野外区域不作为删除证据。可撤销上一轮扫描。
 
 ## 从源码安装
@@ -105,7 +107,7 @@ xcrun devicectl list devices
 | --- | --- | --- |
 | 深度与位姿 | [Depth](DarkMesh/Depth.swift) · [Tracking](DarkMesh/Tracking.swift) | 相机内参反投影、无效深度过滤、ARKit 追踪、Core Motion 姿态约束与点到平面配准 |
 | 跨镜头对齐 | [Alignment](DarkMesh/Alignment.swift) · [选点界面](DarkMesh/AlignmentView.swift) | 三点刚体配准、局部迭代细化、误差与重叠检查 |
-| 空间融合 | [Fusion](DarkMesh/Fusion.swift) | 后置 2.5 cm、前置 3 mm 体素加权融合、深度跳变过滤、历史冲突清理，每层最多 24 万点和 72 万个三角面 |
+| 空间融合 | [Fusion](DarkMesh/Fusion.swift) | 后置 2.5 cm、前置 3 mm 体素加权融合、深度跳变过滤、历史冲突清理，每层最多 192 万点，容量紧张时逐级合并相邻体素 |
 | 实时绘制 | [Renderer](DarkMesh/Renderer.swift) · [Shaders](DarkMesh/Shaders.swift) | Metal 双深度合成、距离光谱、空间网纹、点精灵与实测扫描动画 |
 | 显示调节 | [参数](DarkMesh/VisionControls.swift) · [深度防抖](DarkMesh/StableDepth.swift) · [网格简化](DarkMesh/DisplayMesh.swift) | 重投影、保留边界的显示减面、实时调节与持久化 |
 | 轨迹与返程 | [RouteCorrection](DarkMesh/RouteCorrection.swift) · [ReturnGuide](DarkMesh/ReturnGuide.swift) | AR 锚点局部修正与分段回溯 |

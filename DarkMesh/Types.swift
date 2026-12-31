@@ -113,6 +113,34 @@ struct Options: Codable, Equatable {
     var pointSize: Float = 4, density: Float = 1, lineWidth: Float = 1, complexity: Float = 1
     var brightness: Float = 1, glow: Float = 0.24, displayRange: Float = 6, scanRange: Float = 5
     var speed: Float = 1, retention: Float = 0, camera: Float = 0
+    // A timeout and evidence from a rescan are independent policies.
+    // Zero has always meant no expiration in saved preferences.
+    private var lastDuration: Float?
+    private var nightChanges: Bool?
+    private var capacity: Int?
+    static let minPoints = 240_000, maxPoints = 1_920_000
+    static let durations: [Float] = [0,30,60,120,300,600,1800,3600,7200,14400,28800,86400]
+    var pointBudget: Int {
+        get { min(Self.maxPoints,max(Self.minPoints,capacity ?? 960_000)) }
+        set { capacity = min(Self.maxPoints,max(Self.minPoints,newValue)) }
+    }
+    var permanent: Bool {
+        get { retention == 0 }
+        set {
+            if newValue && retention > 0 { lastDuration = retention }
+            retention = newValue ? 0 : lastDuration ?? 600
+        }
+    }
+    var updateNightObjects: Bool {
+        get { nightChanges ?? true }
+        set { nightChanges = newValue }
+    }
+    static func durationLabel(_ seconds:Float) -> String {
+        if seconds == 0 { return "永久" }
+        if seconds < 60 { return "\(Int(seconds)) 秒" }
+        if seconds < 3600 { return "\(Int(seconds/60)) 分钟" }
+        return "\(Int(seconds/3600)) 小时"
+    }
     var sweep = Sweep.radial, quality = Quality.auto
     var memory = true, history = true, record = true, showPath = true, paused = false
     var hud: Set<HUD> = [.overlap,.cross,.distance,.mode,.tracking,.count,.mini,.travel]
@@ -145,6 +173,8 @@ struct Stats {
     var space = false, needsAlignment = false, walking = false
     var autoAligning = false
     var spacePoints = 0, canPromoteMap = false
+    var memoryPoints = 0, memorySpacing: Float = 0
+    var capacityReached = false
     var modelFaces = 0, renderedFaces = 0, liveFaces = 0
     var overlap: Float?
     var guideText = ""

@@ -1,6 +1,47 @@
 import XCTest
 
 final class LayerPanelTests: XCTestCase {
+    func testMemoryIsIndependentOfRescan() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let layers = app.buttons["openLayers"]
+        XCTAssertTrue(layers.waitForExistence(timeout:10))
+        layers.tap()
+        app.buttons["高级调节"].tap()
+        let permanent = app.switches["permanentMemory"].firstMatch
+        XCTAssertTrue(permanent.waitForExistence(timeout:5))
+        let rescan = app.switches["rescanChanges"].firstMatch
+        XCTAssertTrue(rescan.waitForExistence(timeout:5))
+        func toggle(_ control:XCUIElement) {
+            control.coordinate(withNormalizedOffset:CGVector(dx:0.92,dy:0.5)).tap()
+        }
+        let original = rescan.value as? String
+        let duration = app.sliders["保留时长"]
+        if !duration.exists { toggle(permanent) }
+        if !duration.waitForExistence(timeout:3) {
+            XCTFail(String(app.debugDescription.prefix(5000)))
+            return
+        }
+        duration.adjust(toNormalizedSliderPosition:0.8)
+        let time = duration.value as? String
+        toggle(permanent)
+        XCTAssertTrue(duration.waitForNonExistence(timeout:4))
+        XCTAssertTrue(rescan.isEnabled)
+        XCTAssertEqual(rescan.value as? String,original)
+        toggle(rescan)
+        XCTAssertNotEqual(rescan.value as? String,original)
+        toggle(rescan)
+        let budget = app.sliders["每层点云容量"]
+        let before = budget.value as? String
+        budget.adjust(toNormalizedSliderPosition:before == "192 万点" ? 0.4 : 1)
+        XCTAssertNotEqual(budget.value as? String,before)
+        toggle(permanent)
+        XCTAssertTrue(duration.waitForExistence(timeout:3))
+        XCTAssertEqual(duration.value as? String,time)
+        toggle(permanent)
+    }
+
     func testNightTuning() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -27,7 +68,7 @@ final class LayerPanelTests: XCTestCase {
         app.buttons["高级调节"].tap()
         let form = app.collectionViews.firstMatch
         let steps = app.switches["阶面衔接"]
-        for _ in 0..<5 where !steps.isHittable { form.swipeUp() }
+        for _ in 0..<8 where !steps.isHittable { form.swipeUp() }
         XCTAssertTrue(steps.isHittable)
     }
 

@@ -3,15 +3,21 @@ import simd
 
 /// All operations, including snapshots, are serialized by the capture queue.
 final class Fusion {
-    static let pointLimit = 240_000
+    static let pointLimit = Options.maxPoints
     static let indexLimit = pointLimit * 9
-    private var voxel: Float
-    init(closeUp: Bool = false) { voxel = closeUp ? 0.003 : 0.025 }
+    private(set) var voxel: Float
+    private var baseVoxel: Float
+    private(set) var capacityReached = false
+    init(closeUp: Bool = false) {
+        baseVoxel = closeUp ? 0.003 : 0.025
+        voxel = baseVoxel
+    }
 
-    var detailed: Bool { voxel < 0.01 }
+    var detailed: Bool { baseVoxel < 0.01 }
     func retainFineDetail() {
         guard !detailed else { return }
-        voxel = 0.003
+        baseVoxel = 0.003
+        voxel = baseVoxel
         reindex()
     }
 
@@ -19,7 +25,7 @@ final class Fusion {
     private var lookup = [UInt64: UInt32]()
     private var weights = [UInt8]()
     private var misses = [UInt8]()
-    private var checkpoint: (Geometry, [UInt8], [UInt8])?
+    private var checkpoint: (Geometry, [UInt8], [UInt8], Float, Bool)?
     private var scanning = false
     private var cursor = 0
     private var oldest: Float = .infinity
@@ -38,14 +44,14 @@ final class Fusion {
     func beginScan() {
         guard !scanning else { return }
         scanning = true
-        checkpoint = (mesh, weights, misses)
+        checkpoint = (mesh, weights, misses, voxel, capacityReached)
     }
 
     func endScan() { scanning = false }
 
     func undo() {
         guard let previous = checkpoint else { return }
-        (mesh, weights, misses) = previous
+        (mesh, weights, misses, voxel, capacityReached) = previous
         checkpoint = nil
         scanning = false
         reindex()
@@ -53,7 +59,10 @@ final class Fusion {
 
     func clear() { restore(Geometry()) }
 
-    func restore(_ geometry: Geometry) {
+    func restore(_ geometry: Geometry, spacing:Float? = nil) {
+        voxel = baseVoxel
+        if let spacing, spacing.isFinite, spacing >= baseVoxel, spacing <= 0.21 { voxel = spacing }
+        capacityReached = false
         mesh = geometry
         weights = Array(repeating: 1, count: count)
         misses = Array(repeating: 0, count: count)
@@ -99,6 +108,7 @@ final class Fusion {
             keptMisses.append(misses[i])
         }
         if out.samples.count != count {
+            capacityReached = false
             for i in stride(from: 0, to: mesh.indices.count, by: 3) {
                 let a = remap[Int(mesh.indices[i])]
                 let b = remap[Int(mesh.indices[i + 1])]
@@ -118,6 +128,79 @@ final class Fusion {
         }
     }
 
+    // Sorted vertex triples fit in 63 bits at the largest selectable budget.
+    @inline(__always) private func faceKey(_ a:UInt32,_ b:UInt32,_ c:UInt32) -> UInt64 {
+        let low = min(a,b,c), high = max(a,b,c)
+        let mid = a ^ b ^ c ^ low ^ high
+        return UInt64(low) | (UInt64(mid) << 21) | (UInt64(high) << 42)
+    }
+
+    // Doubling the cell width nests all previous cells inside new cells.
+    // Keep an actual measured representative per occupied cell, never drop a
+    // whole room by age. Only existing measured faces may survive the remap.
+    private func coarsen() {
+        voxel *= 2
+        var ids = [UInt32](repeating:0,count:count)
+        var out = Geometry()
+        var kept = [UInt8]()
+        lookup.removeAll(keepingCapacity:true)
+        out.samples.reserveCapacity(count/2)
+        for (i,s) in mesh.samples.enumerated() {
+            let key = key(s.position)
+            if let id = lookup[key] {
+                ids[i] = id
+                let j = Int(id)
+                let center = (floor(s.position/voxel)+0.5)*voxel
+                let old = out.samples[j]
+                if simd_distance_squared(s.position,center) < simd_distance_squared(old.position,center) {
+                    out.samples[j].position = s.position
+                    kept[j] = weights[i]
+                }
+                out.samples[j].time = max(old.time,s.time)
+            } else {
+                let id = UInt32(out.samples.count)
+                ids[i] = id
+                lookup[key] = id
+                out.samples.append(s)
+                kept.append(weights[i])
+            }
+        }
+        var seen = Set<UInt64>()
+        for i in stride(from:0,to:mesh.indices.count,by:3) {
+            let ia = Int(mesh.indices[i]), ib = Int(mesh.indices[i+1]), ic = Int(mesh.indices[i+2])
+            let a = ids[ia], b = ids[ib], c = ids[ic]
+            guard a != b, b != c, a != c else { continue }
+            let p = mesh.samples[ia].position, q = out.samples[Int(a)].position
+            let old = simd_cross(mesh.samples[ib].position-p,mesh.samples[ic].position-p)
+            let new = simd_cross(out.samples[Int(b)].position-q,out.samples[Int(c)].position-q)
+            guard simd_dot(old,new) > 0, seen.insert(faceKey(a,b,c)).inserted else { continue }
+            out.indices.append(a); out.indices.append(b); out.indices.append(c)
+        }
+        mesh = out
+        weights = kept
+        misses = Array(repeating:0,count:count)
+        oldest = mesh.samples.reduce(Float.infinity) { min($0,$1.time) }
+        cursor = 0
+    }
+
+    // Repeated captures of a full but stationary view need no regridding.
+    private func needsSpace(_ grid:DepthGrid, pose:simd_float4x4, range:Float, limit:Int) -> Bool {
+        if count > limit { return true }
+        if count + grid.points.count <= limit && mesh.indices.count < limit*9 { return false }
+        var fresh = Set<UInt64>()
+        for p in grid.points where p.z < 0 && -p.z <= range && simd_length_squared(p) < 10_000 {
+            let v = pose * SIMD4(p,1)
+            let world = SIMD3(v.x,v.y,v.z)
+            guard simd_length_squared(world) < 4e8 else { continue }
+            let k = key(world)
+            if lookup[k] == nil {
+                fresh.insert(k)
+                if count+fresh.count > limit || mesh.indices.count >= limit*9 { return true }
+            }
+        }
+        return false
+    }
+
     enum UpdatePolicy {
         case accumulate      // Manual scan: keep all earlier observations.
         case rescan          // Manual scan: compare the entire map on each capture.
@@ -125,22 +208,16 @@ final class Fusion {
     }
 
     func integrate(_ grid: DepthGrid, pose: simd_float4x4, time: Float, range: Float,
-                   policy: UpdatePolicy = .passive, weightLimit: Int = 15, confirmations: Int = 3) {
+                   policy: UpdatePolicy = .passive, weightLimit: Int = 15, confirmations: Int = 3, budget:Int = Fusion.pointLimit) {
         guard range > 0, time.isFinite else { return }
-        // Reclaim confirmed empty voxels before evicting unrelated map data.
+        // Explicit rescan changes are independent of the capacity policy.
         if policy != .accumulate {
             removeContradictions(grid, pose: pose, range: range, immediate: policy == .rescan, confirmations:confirmations)
         }
-        if count >= Self.pointLimit {
-            // Evict the least recently seen quarter. Break timestamp ties by
-            // insertion order to avoid discarding an entire large sweep.
-            let times = mesh.samples.map(\.time).sorted()
-            let limit = times[count / 4]
-            var tied = count / 4 - times.prefix(while: { $0 < limit }).count
-            compact { s, _ in
-                if s.time == limit && tied > 0 { tied -= 1; return false }
-                return s.time >= limit
-            }
+        let limit = max(1,min(Self.pointLimit,budget))
+        capacityReached = false
+        while voxel*2 <= 0.201 && needsSpace(grid,pose:pose,range:range,limit:limit) {
+            coarsen()
         }
         let cap = UInt8(max(1,min(64,weightLimit)))
         var remap = [UInt32](repeating: .max, count: grid.points.count)
@@ -161,7 +238,7 @@ final class Fusion {
                 mesh.samples[j] = sample
                 weights[j] = min(weights[j] + 1, cap)
                 misses[j] = 0
-            } else if count < Self.pointLimit {
+            } else if count < limit {
                 let idx = UInt32(count)
                 lookup[k] = idx
                 remap[i] = idx
@@ -169,23 +246,21 @@ final class Fusion {
                 weights.append(1)
                 misses.append(0)
                 oldest = min(oldest, time)
-            }
+            } else { capacityReached = true }
         }
 
         // Keep measured connectivity only. Avoid stacking a new surface on
         // every revisit. Within this frame deduplicate triangles collapsed
-        // onto the same three voxels (indices fit comfortably in 20 bits).
+        // onto the same three voxels (indices fit in 21 bits).
         var added = Set<UInt64>()
         for i in stride(from: 0, to: grid.triangles.count, by: 3) {
-            if mesh.indices.count >= Self.indexLimit { break }
+            if mesh.indices.count >= limit*9 { capacityReached = true; break }
             let a = remap[Int(grid.triangles[i])]
             let b = remap[Int(grid.triangles[i+1])]
             let c = remap[Int(grid.triangles[i+2])]
             let high = max(a, b, c)
             guard high != .max, high >= initial, a != b, b != c, a != c else { continue }
-            let low = min(a, b, c)
-            let mid = a ^ b ^ c ^ low ^ high
-            let code = UInt64(low) | (UInt64(mid) << 20) | (UInt64(high) << 40)
+            let code = faceKey(a,b,c)
             guard added.insert(code).inserted else { continue }
             mesh.indices.append(a)
             mesh.indices.append(b)

@@ -435,6 +435,8 @@ struct Interface: View {
             }
         } else if o.mode == .night && o.tuning.source == .model && !s.reliable {
             Text("仅模型 · 定位不稳，暂停更新").font(.caption).foregroundStyle(amber).padding(8).panel()
+        } else if s.capacityReached && s.notice.isEmpty {
+            Text("容量已满 · 保留旧地图，调高容量后补扫").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if !s.notice.isEmpty || scanning {
             Text(!s.notice.isEmpty ? s.notice : o.paused ? "已暂停" : s.scanning ? "采集中" : "轻触扫描 · 长按连续采集")
                 .font(.caption).foregroundStyle(phosphor).shadow(color: .black, radius: 2)
@@ -709,11 +711,7 @@ private struct ControlPanel: View {
             } else { Toggle("空间记忆", isOn: $model.options.memory) }
             Toggle("扫描显示已采集模型", isOn: $model.options.history)
             Picker("记忆保留", selection: $model.options.retention) {
-                Text("不定时清除").tag(Float(0))
-                Text("30 秒").tag(Float(30))
-                Text("2 分钟").tag(Float(120))
-                Text("10 分钟").tag(Float(600))
-                Text("1 小时").tag(Float(3600))
+                ForEach(Options.durations,id:\.self) { Text(Options.durationLabel($0)).tag($0) }
             }
             if !model.options.front {
                 Toggle("记录路径", isOn: $model.options.record)
@@ -731,7 +729,7 @@ private struct ControlPanel: View {
         } footer: {
             Text(model.options.updateMovedObjects
                  ? "复扫更新 · 当新扫描测到旧物体后方的表面时，移除已腾空位置的旧点和网格。被遮挡或没有深度的区域会保留。"
-                 : "保留历史 · 新扫描叠加到原地图，物体移动前后的轮廓都会保留。记忆时限和容量上限仍然生效。")
+                 : "保留历史 · 新扫描叠加到原地图，物体移动前后的轮廓都会保留。仍遵循记忆时限设置。")
         }
         Section("扫描") {
             select("扫描动画", $model.options.sweep)

@@ -1,4 +1,4 @@
-// Synthetic tests only. swiftc -O DarkMesh/{Types,Alignment,Fusion,Archive}.swift Tests/AlignmentTests.swift -o .build/testAlignment
+// Synthetic tests only. swiftc -O DarkMesh/{Types,ExposureControl,Alignment,Fusion,Archive}.swift Tests/AlignmentTests.swift -o .build/testAlignment
 import Foundation
 import simd
 

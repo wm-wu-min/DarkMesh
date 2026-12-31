@@ -24,6 +24,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var lastMatch = -Double.infinity
     private var memory = MemoryPressure()
     private var lastSpaceRead = -Double.infinity
+    private var depthCount = 0, depthStart:Double = 0
     private var warningSubscription: AnyCancellable?
     private var budget: Int { o.dynamicCapacity ? Fusion.pointLimit : o.pointBudget }
     private var direct: DirectCapture?
@@ -139,6 +140,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         stats.renderedFaces = snapshot.memory.indices.count/3
         stats.liveFaces = snapshot.live.indices.count/3
         if stats.singleFrame {
+            snapshot.inertialPreview = false
+            snapshot.inertialCapture = false
             snapshot.path = []
             snapshot.marks = []
             snapshot.reliable = false
@@ -180,7 +183,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
             }
             publish()
@@ -198,6 +201,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         cancelRelock()
         localReliable = false; trackingEpoch += 1
         stats.tracking = label; stats.reliable = false; stats.quality = 0
+        scene.inertialPreview = false; scene.inertialCapture = false; stats.inertialCapture = false
+        depthCount = 0; depthStart = 0; stats.depthHz = 0
         stats.guideBearing = nil
         stats.overlap = nil
         if guide.status != .idle { stats.guideText = "返程暂停 · 等待定位" }
@@ -382,9 +387,18 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                          _ timestamp: Double,_ image: CVPixelBuffer?,_ arPose: simd_float4x4?) {
         let now = CACurrentMediaTime()
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= 2
+        if depthStart == 0 { depthStart = now; depthCount = 0 }
+        else {
+            depthCount += 1
+            if now-depthStart >= 1 {
+                stats.depthHz = Int((Double(depthCount)/(now-depthStart)).rounded())
+                depthCount = 0; depthStart = now
+            }
+        }
         if now-scene.timestamp < (hot || o.quality == .eco ? 0.030 : 0.010) { return }
         guard CVPixelBufferGetPixelFormatType(depth) == kCVPixelFormatType_DepthFloat32 else { return }
         let width = CVPixelBufferGetWidth(depth)
+        stats.depthSize = "\(width)×\(CVPixelBufferGetHeight(depth))"
         let lowPower = hot || o.quality == .eco
         let target: Float = o.front ? (lowPower ? 160 : 320) :
             (lowPower ? 92 : o.quality == .high || o.mode == .scanner ? 256 : 150)
@@ -397,14 +411,21 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         let validCount = grid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) }
         if validCount > 0 { lastUsable = now }
         var nav = o.navigation
+        if hot { nav.landmarks = false }
         if usingDirect && nav.policy == .visual { nav.policy = .hybrid }
         stats.exposureStatus = exposure.update(device:usingDirect ? direct?.camera : arCamera,
             profile:nav.exposure,milliseconds:nav.milliseconds,iso:nav.iso,ar:!usingDirect,timestamp:now)
         let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front,
-                                    image:usingDirect && !hot ? image : nil,settings:nav)
+                                    image:!hot ? image : nil,settings:nav)
         let cameraInfo = usingDirect ? (o.front ? "前置深度" : "后置直连") :
             (nav.policy == .geometry ? "已忽略视觉位姿" : visualState)
-        stats.trackingDetail = cameraInfo + (validCount < 50 ? " · 深度不足" : result.reliable ? "" : " · 暂停写图")
+        scene.inertialPreview = result.estimated && !readOnly && !stats.singleFrame
+        scene.inertialCapture = scene.inertialPreview && result.supported && validCount >= 96
+        stats.inertialCapture = scene.inertialCapture
+        stats.trackingDetail = cameraInfo + (validCount < 50 ? " · 深度不足" : scene.inertialCapture ? " · 仅追加" : result.reliable ? "" : " · 暂停写图")
+        stats.inertialStatus = !nav.acceleration ? "惯性推算关闭" : !tracker.calibrated ? "请静止约 0.5 秒校准" :
+            (tracker.stationary ? "已校准 · 静止" : "已校准 · 运动") +
+            (result.estimated ? String(format:" · 推算 %.1f cm",tracker.displacement*100) : "")
         stats.motionStatus = tracker.lastAttitude == nil ? "等待姿态" :
             (tracker.magneticActive ? "姿态＋磁校正" : "姿态") + (tracker.usedVisual ? " · 灰度匹配" : "")
         if now-lastSpaceRead > 0.5 {
@@ -442,7 +463,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if stats.autoAligning && readOnly && localReliable && validCount >= 80 {
             tryRegistration(grid, now:now, hot:hot)
         }
-        if scene.firstPerson && !scene.reliable { scene.firstPerson = false; finishScan() }
+        if scene.firstPerson && !scene.reliable && !scene.inertialPreview { scene.firstPerson = false; finishScan() }
         scene.image = o.camera > 0 && (o.mode == .night || (o.mode == .map && scene.firstPerson)) ? image : nil
         if !o.directDepth && usingDirect {
             stats.warning = "已直连 LiDAR · 点此恢复 ARKit"
@@ -485,16 +506,16 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             let modelOnly = tuning.source == .model
             let interval = max(hot ? 0.8 : 0.1,1.0/Double(tuning.fusionHz))
             let canUpdate = !spaceActive || modelOnly || (tuning.source == .blend && tuning.sharedRefresh)
-            if proposal == nil && canUpdate && scene.reliable && (o.memory || modelOnly) && now-lastFusion >= interval {
+            if proposal == nil && canUpdate && scene.canScan && (o.memory || modelOnly) && now-lastFusion >= interval {
                 lastFusion = now
                 trimForCapture(fusion,incoming:grid.points.count)
                 fusion.integrate(grid,pose:scene.pose,time:time,range:o.captureLimit,
-                                 policy:o.updateNightObjects ? .passive : .accumulate,
+                                 policy:scene.reliable && o.updateNightObjects ? .passive : .accumulate,
                                  weightLimit:Int(tuning.weight),confirmations:Int(tuning.confirmations),budget:budget)
                 refresh(continuous:true)
             }
             stats.count = spaceActive || modelOnly ? fusion.count : validCount
-        } else if hold && scene.reliable && now-scanTime > max(hot ? 0.35 : 0.1,1/Double(tuning.scanHz)) {
+        } else if hold && scene.canScan && now-scanTime > max(hot ? 0.35 : 0.1,1/Double(tuning.scanHz)) {
             capture(grid,now)
         }
         if proposal == nil && o.retention > 0 && now-lastExpiry > 2 && !readOnly && !stats.singleFrame {
@@ -573,7 +594,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         scene.scanView = scene.pose.inverse
         trimForCapture(scans,incoming:grid.points.count)
         scans.integrate(grid, pose: scene.pose, time: seconds(now), range: o.captureLimit,
-                        policy: o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight),budget:budget)
+                        policy: scene.reliable && o.updateMovedObjects ? .rescan : .accumulate,weightLimit:Int(o.tuning.weight),budget:budget)
         scanTime = now
         lastOverlap = 0
         refresh(continuous:true)
@@ -635,6 +656,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func apply(_ value: Options) {
         let old = o
         scene.options = value
+        if old.navigation.acceleration != value.navigation.acceleration || old.navigation.policy != value.navigation.policy {
+            tracker.calibrate()
+            scene.inertialCapture = false; scene.inertialPreview = false; stats.inertialCapture = false
+        }
         if old.navigation != value.navigation || old.mode != value.mode { cancelRelock() }
         if running && old.navigation.magnetic != value.navigation.magnetic {
             tracker.configureMotion(value.navigation.magnetic)
@@ -710,7 +735,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             if o.paused { notice("请先恢复扫描"); return }
             handle(.scanStart)
             handle(.scanEnd)
-        } else if o.mode == .night && scene.reliable {
+        } else if o.mode == .night && scene.canScan {
             scene.options.mode = .scanner
             scene.options.style = .points
             scene.options.paused = false
@@ -724,6 +749,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
 
     private func handle(_ action: Action) {
         switch action {
+        case .calibrateMotion:
+            tracker.calibrate()
+            scene.inertialCapture = false; scene.inertialPreview = false; stats.inertialCapture = false
+            stats.inertialStatus = "请静止约 0.5 秒校准"
+            notice("保持手机静止 · 正在校准")
         case let .keepSpace(source): switchCamera(to:source)
         case .addToSpace:
             if stats.singleFrame { promoteDetail() }
@@ -767,7 +797,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             if !o.history { notice("历史显示已关闭 · 可在图层中开启") }
             let inTour = o.mode == .map && scene.firstPerson && spaceActive
             guard (!o.paused && o.mode == .scanner) || inTour, !hold, proposal == nil else { return }
-            guard scene.reliable, CACurrentMediaTime()-scene.timestamp < 0.3, let grid = lastGrid else {
+            guard scene.canScan, CACurrentMediaTime()-scene.timestamp < 0.3, let grid = lastGrid else {
                 notice("定位不稳，未写入 · 请缓慢对准有立体细节的区域"); return
             }
             guard grid.points.contains(where: { $0.z < 0 && -$0.z <= o.captureLimit }) else {

@@ -42,7 +42,7 @@ final class WatchRelay: NSObject, WCSessionDelegate {
         let close = options.mode == .night && options.front && !stats.space
         fields["shutter"] = stats.singleFrame ? "加入空间" : close ? "精扫" : "采集"
         fields["ready"] = !stats.busy && !stats.scanning && !stats.needsAlignment &&
-            (stats.singleFrame || close || (live && stats.reliable && !options.paused && (options.mode != .map || stats.space)))
+            (stats.singleFrame || close || (live && (stats.reliable || stats.inertialCapture) && !options.paused && (options.mode != .map || stats.space)))
         if live, let distance = stats.distance, distance.isFinite, distance > 0 {
             fields["distance"] = Double(distance)
         }

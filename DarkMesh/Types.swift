@@ -75,6 +75,16 @@ enum TrackingPolicy: String, Codable, CaseIterable {
     case hybrid = "自动融合", geometry = "深度惯性", visual = "仅 ARKit"
 }
 struct NavigationSettings: Codable, Equatable {
+    private var predictionWindow: Float?
+    private var usePatches: Bool?
+    var horizon:Float {
+        get { predictionWindow ?? 1.5 }
+        set { predictionWindow = min(3,max(0.5,newValue)) }
+    }
+    var landmarks:Bool {
+        get { usePatches ?? true }
+        set { usePatches = newValue }
+    }
     var environment = TrackingScene.indoor
     var policy = TrackingPolicy.hybrid
     var acceleration = true, magnetic = true
@@ -201,6 +211,8 @@ struct Options: Codable, Equatable {
     }
 }
 struct Stats {
+    var inertialCapture = false
+    var depthHz = 0, depthSize = "", inertialStatus = "等待运动数据"
     var singleFrame = false
     var space = false, needsAlignment = false, walking = false
     var autoAligning = false
@@ -224,6 +236,7 @@ struct Stats {
     var extent = "", busy = false
 }
 enum Action {
+    case calibrateMotion
     case keepSpace(DepthSource), addToSpace, align, cancelAlignment(UUID)
     case acceptAlignment(UUID, simd_float4x4, Float, Float), walk
     case closeUp, measure, clearMeasure, guide, scanStart, scanEnd, undo, clear, erase, resetPath, resetAll, retry

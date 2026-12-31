@@ -1,8 +1,8 @@
 import CoreVideo
 import simd
 
-/// A short-baseline translation prior for depth matching. No pose, camera
-/// buffers or visual map are retained. An absent match must never permit a scan.
+/// A short-baseline translation measurement for depth matching. No pose,
+/// camera buffers or visual map are retained. The tracker checks metric overlap.
 struct VisualSeed {
     private typealias V = SIMD3<Float>
     private struct Frame {

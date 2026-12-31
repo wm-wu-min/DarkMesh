@@ -345,6 +345,7 @@ struct Interface: View {
             } else if has(.sensor) { Text(s.sensor) }
             if o.navigation.showDiagnostics && !s.singleFrame {
                 Text(s.trackingDetail)
+                if o.navigation.acceleration && o.navigation.policy != .visual { Text(s.inertialStatus) }
                 Text(s.exposureStatus)
                 if o.navigation.matchMap { Text(s.matchStatus) }
                 if o.navigation.usesGPS { Text(s.gpsStatus) }
@@ -357,7 +358,7 @@ struct Interface: View {
             if has(.count) || has(.fps) {
                 HStack(spacing: 9) {
                     if has(.count) { Text("\(s.count) PTS") }
-                    if has(.fps) { Text("\(s.fps) FPS") }
+                    if has(.fps) { Text("\(s.fps) FPS · 深度 \(s.depthHz) Hz") }
                 }
             }
             if o.mode == .night && has(.mode) {
@@ -439,7 +440,7 @@ struct Interface: View {
                 HStack { Text(s.warning); Image(systemName: denied ? "gearshape" : "arrow.clockwise") }
                     .font(.caption).foregroundStyle(amber).padding(10).panel()
             }
-        } else if o.mode == .night && o.tuning.source == .model && !s.reliable {
+        } else if o.mode == .night && o.tuning.source == .model && !s.reliable && !s.inertialCapture {
             Text("仅模型 · 定位不稳，暂停更新").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if s.capacityReached && s.notice.isEmpty {
             Text("容量已满 · 保留旧地图，调高容量后补扫").font(.caption).foregroundStyle(amber).padding(8).panel()

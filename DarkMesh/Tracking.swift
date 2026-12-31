@@ -12,6 +12,8 @@ struct TrackingResult {
     var label: String
     var usedAR = false
     var verifying = false
+    var estimated = false
+    var supported = false
 }
 
 private typealias V3 = SIMD3<Float>
@@ -34,7 +36,7 @@ private final class Attitudes {
     private let queue = OperationQueue()
     private let manager = CMMotionManager()
     private let lock = NSLock()
-    private var history: [(Double, Q, V3)] = []
+    private var history: [MotionReading] = []
     private var basis = Q(ix:0,iy:0,iz:0,r:1)
     private var bridge: Q?
     private var generation = 0
@@ -48,7 +50,7 @@ private final class Attitudes {
             manager.stopDeviceMotionUpdates()
             lock.lock()
             generation += 1
-            bridge = history.last?.1
+            bridge = history.last?.attitude
             history.removeAll()
             lock.unlock()
         }
@@ -82,8 +84,10 @@ private final class Attitudes {
                 self.basis = simd_normalize(anchor * attitude.inverse)
                 self.bridge = nil
             }
-            self.history.append((sample.timestamp,self.basis * attitude,self.basis.act(acceleration)))
-            if self.history.count > 50 { self.history.removeFirst(10) }
+            let w = sample.rotationRate
+            self.history.append(MotionReading(time:sample.timestamp,attitude:self.basis * attitude,
+                acceleration:self.basis.act(acceleration),rate:Float(sqrt(w.x*w.x+w.y*w.y+w.z*w.z))))
+            if self.history.count > 130 { self.history.removeFirst(20) }
             self.lock.unlock()
         }
     }
@@ -98,17 +102,19 @@ private final class Attitudes {
         lock.unlock()
     }
 
-    func at(_ t: Double) -> (Q,V3)? {
+    func at(_ t: Double, integrating inertial:inout Inertial) -> (Q,V3)? {
         lock.lock()
         defer { lock.unlock() }
         guard let end = history.last, let start = history.first,
-              t >= start.0 - 0.025, t <= end.0 + 0.04 else { return nil }
-        guard let i = history.lastIndex(where: { $0.0 <= t }) else { return (start.1,start.2) }
-        if i + 1 == history.count { return (end.1,end.2) }
-        let (t0, a, u) = history[i], (t1, b, v) = history[i+1]
-        guard t1 > t0, t1 - t0 < 0.08 else { return nil }
-        let w = Float((t-t0)/(t1-t0))
-        return (simd_slerp(a,b,w),u+(v-u)*w)
+              t >= start.time - 0.025, t <= end.time + 0.04 else { return nil }
+        guard let i = history.lastIndex(where: { $0.time <= t }) else { return (start.attitude,start.acceleration) }
+        let since = inertial.timestamp ?? t-0.02
+        for sample in history[...i] where sample.time > since { inertial.ingest(sample) }
+        if i + 1 == history.count { return (end.attitude,end.acceleration) }
+        let a = history[i], b = history[i+1]
+        guard b.time > a.time, b.time - a.time < 0.08 else { return nil }
+        let w = Float((t-a.time)/(b.time-a.time))
+        return (simd_slerp(a.attitude,b.attitude,w),a.acceleration+(b.acceleration-a.acceleration)*w)
     }
 }
 #endif
@@ -278,12 +284,20 @@ private struct Keyframe {
 
 /// Call on one capture queue. Clients must gate map and route writes on reliable.
 final class Tracker {
+    private var inertia = Inertial()
+    private var supportedStreak = 0
+    private(set) var featureSource = ""
+    var calibrated:Bool { inertia.calibrated }
+    var stationary:Bool { inertia.stationary }
+    var displacement:Float { simd_length(inertia.delta) }
+    func calibrate() { inertia = Inertial(); supportedStreak = 0 }
+    func ingest(_ sample:MotionReading) { inertia.ingest(sample) }
     #if os(iOS)
     private let imu = Attitudes()
     private var visual = VisualSeed()
     private(set) var usedVisual = false
     var magneticActive:Bool { imu.corrected }
-    func configureMotion(_ magnetic:Bool) { imu.start(magnetic:magnetic) }
+    func configureMotion(_ magnetic:Bool) { calibrate(); imu.start(magnetic:magnetic) }
     #endif
     private(set) var worldFromAR: simd_float4x4?
     private var pose = matrix_identity_float4x4
@@ -309,6 +323,7 @@ final class Tracker {
     }
 
     func stop() {
+        calibrate()
         #if os(iOS)
         imu.stop()
         visual = VisualSeed()
@@ -323,6 +338,7 @@ final class Tracker {
     }
 
     func reset(worldFromAR: simd_float4x4? = nil) {
+        calibrate()
         #if os(iOS)
         visual = VisualSeed()
         usedVisual = false
@@ -344,10 +360,11 @@ final class Tracker {
     #if os(iOS)
     func update(grid:DepthGrid,arPose:simd_float4x4?,timestamp:Double,front:Bool,
                 image:CVPixelBuffer?,settings:NavigationSettings) -> TrackingResult {
-        let motion = imu.at(timestamp)
+        let motion = imu.at(timestamp,integrating:&inertia)
         let attitude = motion.map { front ? $0.0 * Q(angle:.pi,axis:[1,0,0]) : $0.0 }
         var measured:V3?
-        if let attitude, let image, settings.useLuma, !front, settings.policy != .visual {
+        if let attitude, let image, settings.useLuma, !front, settings.policy != .visual,
+           arPose == nil || settings.policy == .geometry {
             measured = visual.update(image:image, grid:grid, attitude:attitude, time:timestamp)
         } else { visual = VisualSeed() }
         usedVisual = measured != nil && lastGood != nil && lastGood == lastEstimate && arPose == nil
@@ -359,6 +376,7 @@ final class Tracker {
     // Only a verified map registration may install a new geometric keyframe.
     func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf) {
         depthSinceAR = true
+        inertia.anchor(time:timestamp,measuredVelocity:nil)
         pose = recovered
         worldFromIMU = Q(pose)*attitude.inverse
         worldFromAR = nil
@@ -389,14 +407,24 @@ final class Tracker {
                   acceleration:SIMD3<Float>? = nil,visualDelta:SIMD3<Float>? = nil) -> TrackingResult {
         let before = translation(pose)
         let dt = Float(timestamp - (lastGood ?? timestamp))
-        let guess = prior(dt:dt,motion:acceleration,visual:visualDelta,settings:settings)
+        featureSource = ""
+        let projected = settings.acceleration && settings.policy != .visual
+            ? inertia.prediction(at:timestamp,horizon:settings.horizon) : nil
+        let drift = projected.flatMap { v in worldFromIMU.map { $0.act(v) } }
+        var guess = drift ?? prior(dt:dt,motion:acceleration,visual:visualDelta,settings:settings)
+        let imageStep = visualDelta.flatMap { v in worldFromIMU.map { $0.act(v) } }
+        let useImage = settings.useLuma && lastGood != nil && lastGood == lastEstimate &&
+            dt > 0 && dt < 0.12 && imageStep.map { simd_distance($0,guess) < 0.055 } == true
+        if useImage, let imageStep { guess += (imageStep-guess)*0.55 }
         // A previously bound AR world can restore the basis after a restart.
         // In geometry mode no subsequent visual poses drive the solution.
         let restoreBasis = worldFromAR != nil && worldFromIMU == nil
         var result = solve(grid:grid,arPose:settings.policy == .geometry && !restoreBasis ? nil : arPose,
-                           timestamp:timestamp,attitude:attitude,guess:guess,settings:settings)
+                           timestamp:timestamp,attitude:attitude,guess:guess,settings:settings,
+                           imageStep:useImage ? imageStep : nil,drift:drift)
         lastEstimate = timestamp
         if result.reliable {
+            supportedStreak = 0
             if settings.policy == .geometry, let arPose {
                 worldFromAR = result.pose * arPose.inverse
             }
@@ -404,6 +432,8 @@ final class Tracker {
                 let v = (translation(result.pose)-before)/dt
                 velocity = simd_length(v) < 2.8 ? velocity*0.6 + v*0.4 : .zero
             } else { velocity = .zero }
+            let referenceVelocity = worldFromIMU.map { $0.inverse.act(velocity) }
+            inertia.anchor(time:timestamp,measuredVelocity:referenceVelocity)
             goodStreak = min(goodStreak+1,4)
             if settings.strict && goodStreak<3 {
                 result.reliable = false
@@ -412,16 +442,21 @@ final class Tracker {
             }
         } else {
             goodStreak = 0
+            supportedStreak = result.supported ? min(4,supportedStreak+1) : 0
+            if result.supported && supportedStreak < (settings.strict ? 3 : 2) {
+                result.supported = false
+                result.label = "惯性推算 · 深度核验中"
+            }
             if dt > 0.12 { velocity = .zero }
         }
         return result
     }
 
     private func solve(grid:DepthGrid, arPose:M4?, timestamp:Double,attitude:Q?,
-                       guess:V3, settings:NavigationSettings) -> TrackingResult {
+                       guess:V3, settings:NavigationSettings, imageStep:V3?, drift:V3?) -> TrackingResult {
         lastAttitude = attitude
         let dt = Float(max(0, timestamp - (lastGood ?? timestamp)))
-        let step = min(0.35, 0.045 + dt * 2.8)
+        let step = max(min(0.35, 0.045 + dt * 2.8),drift.map { simd_length($0)+0.06 } ?? 0)
         let previous = translation(pose)
         if let arPose, worldFromAR != nil || lastGood == nil {
             var alignment = worldFromAR ?? matrix_identity_float4x4
@@ -486,13 +521,19 @@ final class Tracker {
         guard let attitude else {
             return TrackingResult(pose: pose, reliable: false, quality: 0, label: "定位丢失")
         }
-        if lastGood == nil && (key == nil || timestamp - (key?.time ?? 0) > 0.3) {
+        let originReady = settings.acceleration && inertia.calibrated && inertia.stationary
+        if lastGood == nil && (originReady || key == nil || timestamp - (key?.time ?? 0) > 0.3) {
             guard grid.points.lazy.filter({ $0.z < -0.1 && simd_length_squared($0) < 49 }).prefix(50).count == 50 else {
                 return TrackingResult(pose: pose, reliable: false, quality: 0, label: "等待深度")
             }
             worldFromIMU = Q(ix: 0, iy: 0, iz: 0, r: 1)
             pose = rigid(attitude, .zero)
             key = Keyframe(grid: grid, pose: pose, time: timestamp)
+            if originReady {
+                lastGood = timestamp
+                depthSinceAR = true
+                return TrackingResult(pose:pose,reliable:true,quality:0.68,label:"静止原点")
+            }
             return TrackingResult(pose: pose, reliable: false, quality: 0.2, label: "深度初始化")
         }
         guard let worldFromIMU, let key else {
@@ -501,6 +542,32 @@ final class Tracker {
         let rotation = worldFromIMU * attitude
         let predicted = rigid(rotation, previous)
         var result = key.match(grid, rotation: rotation, guess: previous + guess, maxStep: lastGood == nil ? 0.15 : step)
+        let minimum = settings.strict ? max(0.56,settings.minimumScore) : settings.minimumScore
+        let basis = Q(key.pose)
+        let relative = basis.inverse*rotation
+        let origin = translation(key.pose)
+        let relativeGuess = basis.inverse.act(previous+guess-origin)
+        if (result?.1 ?? 0) < max(minimum,0.52), settings.landmarks,
+           let match = DepthLandmarks.match(reference:key.grid,current:grid,rotation:relative,guess:relativeGuess) {
+            let point = origin+basis.act(match)
+            if simd_distance(point,previous) <= step && (drift == nil || simd_distance(previous+guess,point) < 0.085) {
+                // A new coarse correspondence can bring ICP back into range.
+                let refined = key.match(grid,rotation:rotation,guess:point,maxStep:min(step,0.055))
+                if let refined, refined.1 >= minimum { result = refined }
+                else if DepthLandmarks.overlap(reference:key.grid,current:grid,rotation:relative,offset:match,strict:true) {
+                    result = (point,0.64,rotation)
+                }
+                if (result?.1 ?? 0) >= minimum { featureSource = "深度特征" }
+            }
+        }
+        if (result?.1 ?? 0) < minimum, let imageStep, simd_length(imageStep) <= step,
+           DepthLandmarks.overlap(reference:key.grid,current:grid,rotation:relative,
+               offset:basis.inverse.act(previous+imageStep-origin),strict:true) {
+            // Texture can constrain tangential motion on a flat surface.
+            // Require matching metric depth in multiple image sectors too.
+            result = (previous+imageStep,0.62,rotation)
+            featureSource = "图像＋深度"
+        }
         // Local loop closure only. Avoid distant look-alike surfaces by
         // requiring proximity, similar orientation and high overlap.
         if settings.localHistory && timestamp - lastRecovery > 0.4 {
@@ -520,11 +587,18 @@ final class Tracker {
                 } else { result = match }
             }
         }
+        if (result?.1 ?? 0) < minimum, let drift, lastGood != nil {
+            let offset = basis.inverse.act(previous+drift-origin)
+            let supported = DepthLandmarks.overlap(reference:key.grid,current:grid,
+                rotation:relative,offset:offset,strict:settings.strict)
+            return TrackingResult(pose:rigid(rotation,previous+drift),reliable:false,
+                quality:supported ? 0.48 : 0.18,label:supported ? "惯性推算 · 深度辅助" : "惯性推算 · 仅预览",
+                estimated:true,supported:supported)
+        }
         guard let (location, confidence, orientation) = result else {
             // Preserve rotational response, but never integrate this pose.
             return TrackingResult(pose: predicted, reliable: false, quality: 0.2, label: "仅姿态 · 定位弱")
         }
-        let minimum = settings.strict ? max(0.56,settings.minimumScore) : settings.minimumScore
         guard confidence >= minimum, simd_distance(previous,location) <= step else {
             return TrackingResult(pose:predicted,reliable:false,quality:confidence,label:"匹配弱 · 暂停写图")
         }
@@ -546,7 +620,7 @@ final class Tracker {
             worldFromAR = pose * simd_inverse(arPose)
             depthSinceAR = false
         }
-        return TrackingResult(pose: pose, reliable: true, quality: confidence, label: "深度惯性")
+        return TrackingResult(pose: pose, reliable: true, quality: confidence, label:featureSource.isEmpty ? "深度惯性" : featureSource)
     }
 }
 

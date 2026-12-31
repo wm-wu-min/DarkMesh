@@ -1,5 +1,5 @@
 // macOS standalone tests. Synthetic inputs stay out of the application target.
-// xcrun swiftc -O DarkMesh/{Types,Depth}.swift Tests/DepthTests.swift -o /tmp/dm-depth && /tmp/dm-depth
+// xcrun swiftc -O DarkMesh/{Types,ExposureControl,Depth}.swift Tests/DepthTests.swift -o /tmp/dm-depth && /tmp/dm-depth
 import AVFoundation
 import simd
 

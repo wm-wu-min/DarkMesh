@@ -1,5 +1,5 @@
 // Standalone macOS checks. Synthetic rays never enter the app target.
-// swiftc -O DarkMesh/{Types,Tracking}.swift Tests/TrackingTests.swift -o /tmp/dm-track && /tmp/dm-track
+// swiftc -O DarkMesh/{Types,ExposureControl,Inertial,DepthLandmarks,Tracking}.swift Tests/TrackingTests.swift -o /tmp/dm-track && /tmp/dm-track
 import Foundation
 import simd
 

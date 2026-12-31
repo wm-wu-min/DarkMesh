@@ -73,6 +73,8 @@ struct SceneState {
     var path: [SIMD3<Float>] = []
     var marks: [SIMD3<Float>] = []
     var reliable = false, firstPerson = false
+    var inertialPreview = false, inertialCapture = false
+    var canScan:Bool { reliable || inertialCapture }
     var image: CVPixelBuffer?
     var timestamp: Double = 0
 }

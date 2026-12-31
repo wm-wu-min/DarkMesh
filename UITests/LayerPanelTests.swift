@@ -76,6 +76,17 @@ final class LayerPanelTests: XCTestCase {
         XCTAssertTrue(app.sliders["曝光时间"].waitForNonExistence(timeout:5))
         app.buttons["深度惯性"].tap()
         XCTAssertTrue(app.switches["磁场辅助航向"].firstMatch.waitForExistence(timeout:5))
+        let form = app.collectionViews.firstMatch
+        let recalibrate = app.buttons["重新静止校准"].firstMatch
+        for _ in 0..<3 where !recalibrate.exists || !recalibrate.isHittable {
+            form.swipeUp(velocity:.slow)
+        }
+        XCTAssertTrue(recalibrate.isHittable)
+        recalibrate.tap()
+        XCTAssertTrue(app.sliders["最长推算时间"].waitForExistence(timeout:3))
+        XCTAssertTrue(app.switches["深度特征点匹配"].firstMatch.waitForExistence(timeout:3))
+        XCTAssertTrue(app.switches["相机纹理与深度联合匹配"].firstMatch.waitForExistence(timeout:3))
+        for _ in 0..<3 where !app.buttons["仅 ARKit"].isHittable { form.swipeDown(velocity:.slow) }
         app.buttons["仅 ARKit"].tap()
         XCTAssertTrue(app.switches["磁场辅助航向"].firstMatch.waitForNonExistence(timeout:5))
         app.buttons["自动融合"].tap()

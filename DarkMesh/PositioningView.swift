@@ -26,6 +26,7 @@ struct PositioningView: View {
                 }
             }
             LabeledContent("当前追踪",value:stats.tracking)
+            LabeledContent("深度输入",value:"\(stats.depthSize) · \(stats.depthHz) Hz")
             Text(stats.trackingDetail).font(.footnote).foregroundStyle(stats.reliable ? Color.secondary : Color.orange)
             Toggle("主画面显示定位详情",isOn:$model.options.navigation.showDiagnostics)
         } header: { Text("使用环境") } footer: {
@@ -59,11 +60,19 @@ struct PositioningView: View {
                 Text("直连没有 ARKit 位姿，当前使用深度惯性。请将深度相机切至后置自动。").font(.footnote).foregroundStyle(.orange)
             }
             if nav.policy != .visual || model.options.directDepth {
-                Toggle("加速度短时预测",isOn:$model.options.navigation.acceleration)
                 Toggle("磁场辅助航向",isOn:$model.options.navigation.magnetic)
+                Toggle("静止校准与惯性推算",isOn:$model.options.navigation.acceleration)
+                if nav.acceleration {
+                    Text(stats.inertialStatus).font(.footnote.monospacedDigit())
+                    Button("重新静止校准") { model.command(.calibrateMotion) }
+                    control("最长推算时间",$model.options.navigation.horizon,0.5...3,0.25,
+                            String(format:"%.2f 秒",nav.horizon))
+                    Text("开始时静止约半秒。推算期间需连续通过深度核验才能补扫，不会删除旧物体或续写路径。超过时间或移动 1 米后等待重新定位。").font(.footnote).foregroundStyle(.secondary)
+                }
+                Toggle("深度特征点匹配",isOn:$model.options.navigation.landmarks)
                 Toggle("邻近关键帧匹配",isOn:$model.options.navigation.localHistory)
                 if !model.options.front {
-                    Toggle("直连时灰度辅助匹配",isOn:$model.options.navigation.useLuma)
+                    Toggle("相机纹理与深度联合匹配",isOn:$model.options.navigation.useLuma)
                 }
                 Text(stats.motionStatus).font(.footnote)
                 Toggle("历史点云匹配",isOn:$model.options.navigation.matchMap)
@@ -77,7 +86,7 @@ struct PositioningView: View {
             }
             Toggle("严格核验后写图",isOn:$model.options.navigation.strict)
         } header: { Text("定位与建图") } footer: {
-            Text("自动融合优先使用正常的 ARKit 位姿，恢复时核对深度。深度惯性使用陀螺仪与重力，并用实测表面校正航向和位移。直连灰度只提供匹配初值。磁场受干扰时可关闭磁校正。严格模式要求连续三帧通过，深度门槛至少 56%。")
+            Text("自动融合优先使用正常的 ARKit 位姿，恢复时核对深度。相机纹理和深度特征须通过多区域核验。全黑时纹理可能不可用。磁场受干扰时可关闭磁校正。严格模式要求连续三帧通过，深度门槛至少 56%。")
         }
     }
 

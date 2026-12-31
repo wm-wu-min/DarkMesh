@@ -166,7 +166,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
         let showLive = o.showsLive && current && t.liveOpacity > 0 && !state.live.samples.isEmpty
-        let showModel = o.showsModel && (orbit || (state.reliable && current)) &&
+        let showModel = o.showsModel && (orbit || ((state.reliable || state.inertialPreview) && current)) &&
             t.modelOpacity > 0 && !state.memory.samples.isEmpty
         if !o.showsModel || state.memory.samples.isEmpty || (!showModel && memory.revision != state.revision) {
             memory = GPUShape()

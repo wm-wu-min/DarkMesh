@@ -222,19 +222,38 @@ final class DirectCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
                 return (format,d)
             }
         }
-        func score(_ pair: (AVCaptureDevice.Format, AVCaptureDevice.Format)) -> Int {
+        typealias Pair = (AVCaptureDevice.Format, AVCaptureDevice.Format)
+        func commonRate(_ pair:Pair) -> Int? {
+            [60,50,30,25,24].first { hz in
+                [pair.0,pair.1].allSatisfy { format in
+                    format.videoSupportedFrameRateRanges.contains {
+                        $0.minFrameRate <= Double(hz) && Double(hz) <= $0.maxFrameRate
+                    }
+                }
+            }
+        }
+        func score(_ pair:Pair) -> Int {
             let size = CMVideoFormatDescriptionGetDimensions(pair.0.formatDescription)
             let width = CMVideoFormatDescriptionGetDimensions(pair.1.formatDescription).width
             if front {
                 let native = CMFormatDescriptionGetMediaSubType(pair.1.formatDescription) == kCVPixelFormatType_DepthFloat32
                 return Int(width)*100 + (native ? 10 : 0) - abs(Int(size.width)-1280) - abs(Int(size.width*3-size.height*4))
             }
-            return Int(width)*100 - abs(Int(size.width)-1920) - abs(Int(size.width*3-size.height*4))
+            return Int(width)*100 + 32*(commonRate(pair) ?? 0) - abs(Int(size.width)-1920) - abs(Int(size.width*3-size.height*4))
         }
         guard let pair = choices.max(by: { score($0) < score($1) }) else { throw front ? CaptureIssue.noTrueDepth : CaptureIssue.noDevice }
         try device.lockForConfiguration()
         device.activeFormat = pair.0
         device.activeDepthDataFormat = pair.1
+        // Set a supported upper rate only. Leave the longest video exposure
+        // to the system so a dim scene can still trade rate for sensitivity.
+        if !front, let hz = commonRate(pair), hz > 30 {
+            let duration = CMTime(value:1,timescale:CMTimeScale(hz))
+            if duration <= device.activeVideoMaxFrameDuration {
+                device.activeVideoMinFrameDuration = duration
+                device.activeDepthDataMinFrameDuration = duration
+            }
+        }
         device.unlockForConfiguration()
         sync = AVCaptureDataOutputSynchronizer(dataOutputs: [depth,video])
         sync?.setDelegate(self, queue: queue)

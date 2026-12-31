@@ -9,6 +9,7 @@ enum AutoRegistration {
         let pose: simd_float4x4
         let rms: Float
         let overlap: Float
+        var improvement: Float = 0
     }
 
     private typealias V = SIMD3<Float>
@@ -174,7 +175,8 @@ enum AutoRegistration {
         return nil
     }
 
-    static func match(grid: DepthGrid, range: Float, reference: [SIMD3<Float>], seed: simd_float4x4) -> Match? {
+    static func match(grid: DepthGrid, range: Float, reference: [SIMD3<Float>], seed: simd_float4x4,
+                      compareSeed:Bool = false) -> Match? {
         let rotation = simd_float3x3((0..<3).map { V(seed[$0].x,seed[$0].y,seed[$0].z) })
         let origin = V(seed[3].x,seed[3].y,seed[3].z)
         guard abs(simd_determinant(rotation)-1) < 0.01, simd_length_squared(origin).isFinite else { return nil }
@@ -204,6 +206,20 @@ enum AutoRegistration {
         }
         var pose = seed
         pose.columns.3 = SIMD4(origin+best.shift,1)
-        return Match(pose:pose,rms:best.rms,overlap:best.overlap)
+        var match = Match(pose:pose,rms:best.rms,overlap:best.overlap)
+        if compareSeed {
+            // Penalize unmatched rays identically at both poses. Otherwise a
+            // shift discarding the hardest surfaces can appear to improve RMS.
+            let cap = radius*radius
+            var before:Float = 0
+            for sample in source {
+                if let p = index.nearest(sample.p,radius) {
+                    before += simd_distance_squared(sample.p,p)
+                } else { before += cap }
+            }
+            let after = best.rms*best.rms*best.overlap + cap*(1-best.overlap)
+            match.improvement = sqrt(before/Float(source.count)) - sqrt(after)
+        }
+        return match
     }
 }

@@ -38,10 +38,11 @@ import simd
             precondition(MapRelock.match(grid:fixture(depth,flat:true),range:3,samples:map,seed:seed,front:front) == nil)
         }
 
-        func check(_ x:Float,_ time:Double, overlap:Float = 0.81, rms:Float = 0.01, recovering:Bool = false) -> V? {
+        func check(_ x:Float,_ time:Double, overlap:Float = 0.81, rms:Float = 0.01, recovering:Bool = false,
+                   improvement: Float = 0.01) -> V? {
             var pose = matrix_identity_float4x4
             pose[3].x = x
-            let m = AutoRegistration.Match(pose:pose,rms:rms,overlap:overlap)
+            let m = AutoRegistration.Match(pose:pose,rms:rms,overlap:overlap,improvement:improvement)
             return verify.verify(m,seed:matrix_identity_float4x4,time:time,front:false,recovering:recovering)
         }
         precondition(check(0.05,1) == nil && check(0.12,1.4) == nil)
@@ -54,6 +55,8 @@ import simd
         precondition(check(0.11,9) == nil)
         precondition(verify.verify(nil,seed:matrix_identity_float4x4,time:9.4,front:false,recovering:false) == nil)
         precondition(check(0.11,9.9) == nil)
+        precondition(check(0.11,10.4,improvement:0.001) == nil && check(0.11,11,improvement:0) == nil)
+        precondition(check(0.006,11.5) == nil && check(-0.006,12) == nil)
         print("PASS revisit correction, dense/old regions, planar rejection and consecutive confidence checks")
     }
 }

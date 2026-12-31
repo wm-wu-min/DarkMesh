@@ -26,7 +26,100 @@ enum TrackingTests {
         return DepthGrid(width: 128, height: 96, points: samples, triangles: [])
     }
 
+    static func driftRegression() {
+        let corner = fixture(), origin = matrix_identity_float4x4
+        var settings = NavigationSettings()
+        let t = Tracker()
+        var time = 0.0
+        @discardableResult func frame(_ grid:DepthGrid, _ angle:Float, _ ar:simd_float4x4? = nil) -> TrackingResult {
+            time += 1/30.0
+            return t.estimate(grid:grid,arPose:ar,timestamp:time,
+                attitude:simd_quatf(angle:angle,axis:[0,1,0]),settings:settings)
+        }
+        frame(corner,0,origin)
+        for _ in 0..<15 { frame(corner,0) }
+        var reset = origin
+        reset[3].x = 0.11
+        let jump = frame(corner,0,reset)
+        let after = frame(corner,0,reset)
+        print("AR reacquisition, unchanged depth (m)",jump.pose[3].x,after.pose[3].x)
+        precondition(jump.reliable && jump.usedAR && after.reliable && after.usedAR)
+        precondition(abs(jump.pose[3].x) < 0.003 && abs(after.pose[3].x) < 0.003)
+        t.reset()
+        settings.policy = .geometry
+        frame(corner,0)
+        var accepted = 0, error:Float = 0, heading:Float = 0
+        for i in 0...90 {
+            let result = frame(corner,Float(i) * 0.00045)
+            if result.reliable {
+                accepted += 1
+                error = max(error,simd_distance(result.pose[3],origin[3]))
+                heading = max(heading,abs(result.pose[2].x))
+            }
+        }
+        print("Static scene with IMU yaw bias, accepted / worst shift (m) / yaw sine",accepted,error,heading)
+        precondition(accepted >= 90 && error < 0.003 && heading < 0.002)
+        t.reset()
+        frame(corner,0)
+        var worst:Float = 0, valid = 0
+        for i in 0...90 {
+            let angle = 0.32*sin(Float(i)*0.04)
+            let q = simd_quatf(angle:angle,axis:[0,1,0])
+            let eye = V(0.1*sin(Float(i)*0.04),0,-Float(i)*0.001)
+            let result = frame(fixture(eye,q),angle + Float(i)*0.0003)
+            if result.reliable {
+                worst = max(worst,simd_distance(result.pose[3],SIMD4(eye,1)))
+                valid += 1
+            }
+        }
+        print("Moving scene with yaw bias, accepted / worst shift (m)",valid,worst)
+        precondition(valid >= 70 && worst < 0.012)
+        // Independently lost returns on a textured corner. Missing values
+        // must never become vertices, even when estimating surface normals.
+        func withHoles(_ grid:DepthGrid,_ seed:UInt32) -> DepthGrid {
+            var g = grid
+            var rng = seed
+            for index in g.points.indices {
+                rng = rng &* 1664525 &+ 1013904223
+                if (rng >> 24) < 64 {
+                    g.points[index] = V(repeating:.nan)
+                } else {
+                    g.points[index] *= 1 + Float(Int(rng & 1023)-512)*0.000003
+                }
+            }
+            return g
+        }
+        t.reset()
+        frame(withHoles(corner,1000),0)
+        valid = 0
+        worst = 0
+        for i in 1...50 {
+            let eye = V(Float(i)*0.0009,0,0)
+            let result = frame(withHoles(fixture(eye),UInt32(i)),Float(i)*0.0002)
+            if result.reliable {
+                worst = max(worst,simd_distance(result.pose[3],SIMD4(eye,1)))
+                valid += 1
+            }
+        }
+        print("Depth gaps, accepted / worst shift (m)",valid,worst)
+        precondition(valid >= 48 && worst < 0.008)
+        t.reset()
+        let plane = fixture(wall:true)
+        for i in 1...20 {
+            let frame = frame(withHoles(plane,UInt32(i)),Float(i)*0.0002)
+            precondition(!frame.reliable)
+        }
+        // Keep healthy visual tracking independent of an inertial yaw bias.
+        settings.policy = .hybrid
+        t.reset()
+        for i in 1...20 {
+            let result = frame(corner,Float(i)*0.003,origin)
+            precondition(result.reliable && result.usedAR && result.pose == origin)
+        }
+    }
+
     static func main() {
+        driftRegression()
         let t = Tracker()
         var time: Double = 0
         func run(_ grid: DepthGrid, _ q: simd_quatf? = identity, ar: simd_float4x4? = nil) -> TrackingResult {

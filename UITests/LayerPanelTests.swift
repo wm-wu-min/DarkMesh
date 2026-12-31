@@ -106,8 +106,13 @@ final class LayerPanelTests: XCTestCase {
         layers.tap()
         app.buttons["高级调节"].tap()
         let form = app.collectionViews.firstMatch
-        let steps = app.switches["阶面衔接"]
-        for _ in 0..<8 where !steps.isHittable { form.swipeUp() }
+        let steps = app.switches["阶面衔接"].firstMatch
+        for _ in 0..<10 {
+            if steps.exists && steps.isHittable { break }
+            let start = form.coordinate(withNormalizedOffset:CGVector(dx:0.025,dy:0.79))
+            let end = form.coordinate(withNormalizedOffset:CGVector(dx:0.025,dy:0.22))
+            start.press(forDuration:0.05,thenDragTo:end,withVelocity:.slow,thenHoldForDuration:0.15)
+        }
         XCTAssertTrue(steps.isHittable)
     }
 

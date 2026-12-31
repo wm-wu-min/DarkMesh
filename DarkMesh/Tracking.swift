@@ -10,6 +10,8 @@ struct TrackingResult {
     var reliable: Bool
     var quality: Float     // UI heuristic, not a calibrated error bound
     var label: String
+    var usedAR = false
+    var verifying = false
 }
 
 private typealias V3 = SIMD3<Float>
@@ -111,8 +113,9 @@ private final class Attitudes {
 }
 #endif
 
-/// Registration in a previous camera's coordinate system. The gyro constrains
-/// all three rotation axes. Point-to-plane ICP solves just the translation.
+/// Registration in a previous camera's coordinate system. Gravity constrains
+/// tilt. Solve translation and a bounded heading correction together so that
+/// a small yaw error cannot masquerade as lateral camera movement.
 /// Keep a keyframe instead of accumulating jitter between neighboring frames.
 private struct Keyframe {
     let grid: DepthGrid
@@ -120,7 +123,8 @@ private struct Keyframe {
     let time: Double
 
     init(grid: DepthGrid, pose: M4, time: Double) {
-        self.grid = DepthGrid(width: grid.width, height: grid.height, points: grid.points, triangles: [])
+        self.grid = DepthGrid(width: grid.width, height: grid.height, points: grid.points,
+                              triangles: [], intrinsics:grid.intrinsics)
         self.pose = pose
         self.time = time
     }
@@ -128,6 +132,7 @@ private struct Keyframe {
     // Recover grid projection from the actual back-projected depth rays, so
     // downsampling and intrinsics changes don't need a camera-specific model.
     private func projection() -> SIMD4<Float>? {
+        if let k = grid.intrinsics, k.x > 0, k.y > 0, simd_length_squared(k).isFinite { return k }
         var sum = SIMD2<Float>.zero, squares = sum, pixel = sum, product = sum
         var count: Float = 0
         for y in stride(from: 0, to: grid.height, by: max(grid.height / 12, 1)) {
@@ -150,10 +155,12 @@ private struct Keyframe {
         return SIMD4(f.x, f.y, c.x, c.y)
     }
 
-    func match(_ current: DepthGrid, rotation: Q, guess: V3, maxStep: Float) -> (V3, Float)? {
+    func match(_ current: DepthGrid, rotation: Q, guess: V3, maxStep: Float) -> (V3, Float, Q)? {
         guard let k = projection() else { return nil }
         let inverse = Q(pose).inverse
         let relative = inverse * rotation
+        let up = inverse.act(V3(0,1,0))
+        var yaw:Float = 0
         let origin = translation(pose)
         var t = inverse.act(guess - origin)
         let step = max(1, Int(sqrt(Double(current.points.count) / 800)))
@@ -177,25 +184,51 @@ private struct Keyframe {
         let trace = covariance.columns.0.x + covariance.columns.1.y + covariance.columns.2.z
         guard simd_determinant(covariance) > 0.00035 * trace * trace * trace else { return nil }
         let w = grid.width, h = grid.height
+        let stridePixels = max(1,min(w,h)/64)
+        let margin = max(2,stridePixels)
+        // Estimate the normal from real returns around the projected pixel.
+        // A single missing neighbour must not invalidate four nearby normals.
+        // Do not cross a measured edge or create geometry in an empty pixel.
+        @inline(__always) func tangent(_ index:Int,_ increment:Int,_ center:V3,_ span:Float) -> V3 {
+            @inline(__always) func side(_ direction:Int) -> V3 {
+                let p = grid.points[index + direction*stridePixels]
+                if p.z.isFinite { return p }
+                let alternate = stridePixels == 1 ? 2 : stridePixels-1
+                return grid.points[index + direction*alternate]
+            }
+            let left = side(-increment), right = side(increment)
+            let a = left - center, b = right - center
+            let bound = span*span*0.49
+            if simd_length_squared(a) < bound {
+                return simd_length_squared(b) < bound ? b-a : -a
+            }
+            return simd_length_squared(b) < bound ? b : V3.zero
+        }
         var score: Float = 0
-        for iteration in 0..<4 {
+        for iteration in 0..<5 {
             var hessian = simd_float3x3(diagonal: .zero)
             var gradient = V3.zero
+            var coupling = V3.zero
+            var turnEnergy:Float = 0, turnGradient:Float = 0
+            let turn = Q(angle:yaw,axis:up)
             var total: Float = 0, error: Float = 0
             let limit: Float = iteration == 0 ? 0.18 : 0.085
-            for p in points {
+            for base in points {
+                let p = turn.act(base)
                 let q = p + t
                 guard q.z < -0.1 else { continue }
                 let x = k.z - k.x * q.x / q.z + 0.5
                 let y = k.w + k.y * q.y / q.z + 0.5
-                guard x >= 1, x < Float(w-1), y >= 1, y < Float(h-1) else { continue }
+                guard x >= Float(margin), x < Float(w-margin),
+                      y >= Float(margin), y < Float(h-margin) else { continue }
                 let i = Int(y) * w + Int(x)
                 let center = grid.points[i]
                 guard abs(center.z - q.z) < limit else { continue }
-                let dx = grid.points[i+1] - grid.points[i-1]
-                let dy = grid.points[i+w] - grid.points[i-w]
-                let span = min(0.32, 6 * -q.z / min(k.x, k.y) + 0.025)
-                guard simd_length_squared(dx) < span * span, simd_length_squared(dy) < span * span else { continue }
+                let span = min(0.32, 6 * Float(stridePixels) * -q.z / min(k.x, k.y) + 0.025)
+                let dx = tangent(i,1,center,span)
+                let dy = tangent(i,w,center,span)
+                guard simd_length_squared(dx) > 1e-10, simd_length_squared(dy) > 1e-10,
+                      simd_length_squared(dx) < span * span, simd_length_squared(dy) < span * span else { continue }
                 let n = simd_normalize(simd_cross(dx, dy))
                 let d = simd_dot(center - q, n)
                 guard abs(d) < limit else { continue }
@@ -203,6 +236,10 @@ private struct Keyframe {
                 let a = weight * n
                 hessian += simd_float3x3(a * n.x, a * n.y, a * n.z)
                 gradient += a * d
+                let lever = simd_dot(simd_cross(up,p),n)
+                coupling += a * lever
+                turnEnergy += weight * lever * lever
+                turnGradient += weight * d * lever
                 error += abs(d) * weight
                 total += weight
             }
@@ -212,19 +249,30 @@ private struct Keyframe {
             // geometry instead of treating the unobserved directions as zero.
             let condition = simd_determinant(hessian) / (total * total * total)
             guard condition > 0.00055 else { return nil }
-            let shift = simd_inverse(hessian) * gradient
+            let inverseH = simd_inverse(hessian)
+            let translationOnly = inverseH * gradient
+            let influence = inverseH * coupling
+            // Eliminate translation first. If the remaining yaw constraint
+            // is weak (e.g. a very small object), keep the inertial heading.
+            let observable = turnEnergy - simd_dot(coupling,influence)
+            let correction:Float = observable > total*0.005 && fraction > 0.44
+                ? (turnGradient - simd_dot(coupling,translationOnly) - yaw*total*0.002)
+                    / (observable + total*0.002) : 0
+            guard abs(correction) <= 0.045, abs(yaw+correction) <= 0.055 else { return nil }
+            yaw += correction
+            let shift = translationOnly - influence * correction
             guard simd_length(shift) < 0.18 else { return nil }
             t += shift
             let residual = error / total
             score = min(0.79, 0.25 + fraction * 0.5 + min(0.1, condition * 10) - residual * 4)
-            if iteration == 3 || simd_length(shift) < 0.001 {
-                guard residual < 0.030, simd_length(shift) < 0.016 else { return nil }
+            if iteration == 4 || (simd_length(shift) < 0.001 && abs(correction) < 0.0005) {
+                guard residual < 0.024, simd_length(shift) < 0.012, abs(correction) < 0.004 else { return nil }
                 break
             }
         }
         let location = origin + Q(pose).act(t)
         guard simd_distance(location, guess) < maxStep else { return nil }
-        return (location, score)
+        return (location, score, simd_normalize(Q(angle:yaw,axis:[0,1,0])*rotation))
     }
 }
 
@@ -247,6 +295,7 @@ final class Tracker {
     private var lastRecovery = -Double.infinity
     private var pendingAR: M4?
     private var pendingCount = 0
+    private var depthSinceAR = false
 
     private var velocity = V3.zero
     private var lastEstimate:Double?
@@ -267,12 +316,18 @@ final class Tracker {
         // A restarted xArbitraryZVertical reference has a new yaw. Only a
         // known AR transform can re-establish that relation in an old world.
         velocity = .zero; lastEstimate = nil; goodStreak = 0
+        depthSinceAR = false
         lastAttitude = nil
         worldFromIMU = nil
         if lastGood == nil { key = nil }
     }
 
     func reset(worldFromAR: simd_float4x4? = nil) {
+        #if os(iOS)
+        visual = VisualSeed()
+        usedVisual = false
+        #endif
+        depthSinceAR = false
         self.worldFromAR = worldFromAR
         pose = matrix_identity_float4x4
         velocity = .zero; lastEstimate = nil; goodStreak = 0
@@ -303,6 +358,7 @@ final class Tracker {
 
     // Only a verified map registration may install a new geometric keyframe.
     func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf) {
+        depthSinceAR = true
         pose = recovered
         worldFromIMU = Q(pose)*attitude.inverse
         worldFromAR = nil
@@ -351,6 +407,7 @@ final class Tracker {
             goodStreak = min(goodStreak+1,4)
             if settings.strict && goodStreak<3 {
                 result.reliable = false
+                result.verifying = true
                 result.label = "连续核验中"
             }
         } else {
@@ -369,10 +426,10 @@ final class Tracker {
         if let arPose, worldFromAR != nil || lastGood == nil {
             var alignment = worldFromAR ?? matrix_identity_float4x4
             var candidate = alignment * arPose
-            // Drop an isolated AR jump. Sustained, internally coherent normal
-            // tracking can still recover after true ARKit relocalization.
-            if lastGood != nil && (simd_distance(previous, translation(candidate)) > step ||
-                    simd_angleBetween(Q(pose), Q(candidate)) > min(1.0, 0.18 + dt * 9)) {
+            let displacement = simd_distance(previous, translation(candidate))
+            let turn = simd_angleBetween(Q(pose), Q(candidate))
+            let jump = lastGood != nil && (displacement > step || turn > min(1.0, 0.18 + dt * 9))
+            if jump {
                 if let pendingAR,
                    simd_distance(translation(candidate), translation(pendingAR)) < 0.1,
                    simd_angleBetween(Q(candidate), Q(pendingAR)) < 0.18 {
@@ -384,18 +441,29 @@ final class Tracker {
                 if pendingCount < 5 {
                     return TrackingResult(pose: pose, reliable: false, quality: 0.2, label: "重定位中")
                 }
-                // After a dark interval a stable AR transform may still be
-                // in a different frame. Prefer simultaneous depth evidence.
-                if settings.policy != .visual, let key, let attitude, let worldFromIMU,
+            }
+            // A recovered AR world can be internally stable but offset by
+            // less than one allowed motion step. Bind it to a simultaneous
+            // depth observation before writing in that coordinate frame.
+            if settings.policy != .visual, lastGood != nil, worldFromIMU != nil,
+               depthSinceAR || jump || displacement > 0.025 + min(dt,0.1)*1.35 {
+                if let key, let attitude, let worldFromIMU,
                    let match = key.match(grid,rotation:worldFromIMU*attitude,guess:previous+guess,maxStep:min(step,0.15)),
-                   match.1 >= max(0.52,settings.minimumScore) {
-                    candidate = rigid(worldFromIMU*attitude,match.0)
-                    alignment = candidate*arPose.inverse
-                } else if settings.strict && settings.policy != .visual {
+                   match.1 >= max(settings.strict ? 0.56 : 0.48,settings.minimumScore) {
+                    let error = simd_distance(match.0,translation(candidate))
+                    if jump || error > (depthSinceAR ? 0.008 : 0.035) ||
+                        simd_angleBetween(Q(candidate),match.2) > (depthSinceAR ? 0.008 : 0.035) {
+                        candidate = rigid(match.2,match.0)
+                        alignment = candidate*arPose.inverse
+                    }
+                } else if jump || (depthSinceAR && (settings.strict || displacement > 0.035 || turn > 0.045)) {
                     return TrackingResult(pose:pose,reliable:false,quality:0.2,label:"跳变 · 等待匹配")
                 }
+            }
+            if jump {
                 history.removeAll()
             }
+            depthSinceAR = false
             pendingCount = 0
             pendingAR = nil
             worldFromAR = alignment
@@ -405,7 +473,7 @@ final class Tracker {
             if grid.points.count >= 50 {
                 key = Keyframe(grid: grid, pose: pose, time: timestamp)
             }
-            return TrackingResult(pose: pose, reliable: true, quality: 0.95, label: "视觉惯性")
+            return TrackingResult(pose: pose, reliable: true, quality: 0.95, label: "视觉惯性", usedAR:true)
         }
         pendingCount = 0
         pendingAR = nil
@@ -444,10 +512,15 @@ final class Tracker {
             }
             if let near, let match = near.match(grid, rotation: rotation, guess: previous, maxStep: min(step, 0.10)),
                match.1 > 0.63 {
-                result = match
+                if let current = result {
+                    // A single old keyframe must not pull an otherwise healthy
+                    // pose onto a different edge in a repeated structure.
+                    if simd_distance(current.0,match.0) < 0.02 && simd_angleBetween(current.2,match.2) < 0.012 &&
+                        match.1 >= current.1 - 0.035 { result = match }
+                } else { result = match }
             }
         }
-        guard let (location, confidence) = result else {
+        guard let (location, confidence, orientation) = result else {
             // Preserve rotational response, but never integrate this pose.
             return TrackingResult(pose: predicted, reliable: false, quality: 0.2, label: "仅姿态 · 定位弱")
         }
@@ -455,10 +528,12 @@ final class Tracker {
         guard confidence >= minimum, simd_distance(previous,location) <= step else {
             return TrackingResult(pose:predicted,reliable:false,quality:confidence,label:"匹配弱 · 暂停写图")
         }
-        pose = rigid(rotation, location)
+        pose = rigid(orientation, location)
+        self.worldFromIMU = simd_normalize(orientation * attitude.inverse)
+        depthSinceAR = true
         lastGood = timestamp
         if simd_distance(translation(key.pose), location) > 0.09 ||
-            simd_angleBetween(Q(key.pose), rotation) > 0.19 || confidence < 0.46 {
+            simd_angleBetween(Q(key.pose), orientation) > 0.19 || confidence < 0.46 {
             if settings.localHistory && timestamp - (history.last?.time ?? -.infinity) > 0.5 {
                 history.append(key)
                 if history.count > 10 { history.removeFirst() }
@@ -469,7 +544,7 @@ final class Tracker {
             // AR first became normal after a dark start. Bind its frame to
             // the already established world using the simultaneous depth fit.
             worldFromAR = pose * simd_inverse(arPose)
-            self.worldFromIMU = rotation * attitude.inverse
+            depthSinceAR = false
         }
         return TrackingResult(pose: pose, reliable: true, quality: confidence, label: "深度惯性")
     }

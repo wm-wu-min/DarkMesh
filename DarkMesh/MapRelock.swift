@@ -52,7 +52,7 @@ struct MapRelock {
         local.reserveCapacity(slots)
         for i in ranks.indices where ranks[i] != .max { local.append(points[i]) }
         guard local.count >= 96 else { return nil }
-        return AutoRegistration.match(grid:grid,range:limit,reference:local,seed:seed)
+        return AutoRegistration.match(grid:grid,range:limit,reference:local,seed:seed,compareSeed:true)
     }
 
     mutating func verify(_ match: AutoRegistration.Match?, seed: simd_float4x4,
@@ -60,18 +60,20 @@ struct MapRelock {
         let previous = pending
         pending = nil
         let rmsLimit: Float = front ? (recovering ? 0.009 : 0.012) : (recovering ? 0.020 : 0.025)
-        let distanceLimit: Float = front ? (recovering ? 0.075 : 0.10) : (recovering ? 0.17 : 0.24)
+        let distanceLimit: Float = front ? (recovering ? 0.075 : 0.04) : (recovering ? 0.17 : 0.12)
         guard let match, time.isFinite,
-              match.overlap >= (recovering ? 0.72 : 0.58), match.overlap <= 1,
+              match.overlap >= 0.72, match.overlap <= 1,
+              recovering || match.improvement >= (front ? 0.0012 : 0.003),
               match.rms >= 0, match.rms <= rmsLimit,
               (0..<3).allSatisfy({ simd_distance_squared(seed[$0],match.pose[$0]) < 1e-6 }) else { return nil }
         let shift = match.pose[3]-seed[3]
         let delta = V(shift.x,shift.y,shift.z)
         guard abs(shift.w) < 0.0001, simd_length(delta) <= distanceLimit else { return nil }
-        let tolerance: Float = front ? (recovering ? 0.009 : 0.014) : (recovering ? 0.020 : 0.028)
+        let tolerance: Float = front ? (recovering ? 0.009 : 0.005) : (recovering ? 0.020 : 0.014)
         guard let previous, previous.front == front, previous.recovering == recovering,
               time-previous.time >= 0.06, time-previous.time <= 2.5,
-              simd_distance(delta,previous.delta) < tolerance else {
+              simd_distance(delta,previous.delta) < tolerance,
+              recovering || simd_dot(delta,previous.delta) > 0.85 * simd_length(delta) * simd_length(previous.delta) else {
             pending = (delta,time,front,recovering)
             return nil
         }

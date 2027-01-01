@@ -97,5 +97,89 @@ import simd
         let bad = visual.estimate(grid:grid(z:1),arPose:nil,timestamp:0.06,attitude:q,settings:nav,visualDelta:V(0.018,0,0))
         precondition(!bad.reliable)
         print("PASS image motion requires consistent measured depth")
+
+        func observer(gap: Bool) -> TrackingResult {
+            let local = Tracker()
+            var settings = NavigationSettings()
+            settings.policy = .geometry
+            settings.strict = true
+            for i in 0...60 { local.ingest(reading(i)) }
+            _ = local.estimate(grid:wall,arPose:seed,timestamp:0.60,attitude:q,settings:settings)
+            var ar = seed
+            for i in 1...30 {
+                ar[3].x = Float(i)*0.018
+                let source = gap && i == 15 ? nil : ar
+                let f = local.estimate(grid:wall,arPose:source,timestamp:0.60+Double(i)/30,attitude:q,settings:settings)
+                precondition(!f.usedAR && abs(f.pose[3].x) < 0.001)
+            }
+            precondition(local.canResumeAR != gap)
+            settings.policy = .hybrid
+            var final = origin
+            for i in 1...8 {
+                final = local.estimate(grid:wall,arPose:ar,timestamp:1.6+Double(i)/30,attitude:q,settings:settings)
+            }
+            return final
+        }
+        let resumed = observer(gap:false)
+        precondition(resumed.usedAR && resumed.reliable && abs(resumed.pose[3].x-0.54) < 0.001)
+        precondition(!observer(gap:true).reliable)
+        print("PASS manual handoff after continuous visual tracking, interrupted handoff rejected")
+        let switching = Tracker()
+        for i in 0...60 { switching.ingest(reading(i)) }
+        var toggles = NavigationSettings()
+        let confirmed = switching.estimate(grid:wall,arPose:seed,timestamp:0.6,attitude:q,settings:toggles)
+        precondition(confirmed.usedAR && confirmed.reliable && switching.calibrated)
+        toggles.policy = .geometry
+        var shifted = seed
+        for i in 1...30 {
+            switching.ingest(reading(i+60))
+            shifted[3].x = Float(i)*0.004
+            let f = switching.estimate(grid:wall,arPose:shifted,timestamp:Double(i+60)/100,attitude:q,settings:toggles)
+            precondition(f.estimated && !f.usedAR && switching.canResumeAR && switching.calibrated)
+        }
+        toggles.policy = .hybrid
+        let returned = switching.estimate(grid:wall,arPose:shifted,timestamp:0.91,attitude:q,settings:toggles)
+        precondition(returned.usedAR && returned.reliable && abs(returned.pose[3].x-0.12) < 0.001)
+        print("PASS round trip from automatic to geometry and back without a new geometric lock")
+        let cold = Tracker()
+        var strict = NavigationSettings()
+        strict.strict = true
+        for i in 0...60 { cold.ingest(reading(i)) }
+        let tentative = cold.estimate(grid:wall,arPose:nil,timestamp:0.6,attitude:q,settings:strict)
+        precondition(tentative.verifying && !tentative.reliable)
+        for i in 1...3 {
+            let frame = cold.estimate(grid:wall,arPose:seed,timestamp:0.6+Double(i)/60,attitude:q,settings:strict)
+            precondition(frame.usedAR && frame.reliable == (i == 3))
+        }
+        let prior = Tracker()
+        for i in 0...60 { prior.ingest(reading(i)) }
+        let existing = prior.estimate(grid:wall,arPose:nil,timestamp:0.6,attitude:q)
+        precondition(existing.reliable)
+        var distant = seed
+        distant[3].x = 0.8
+        let refused = prior.estimate(grid:wall,arPose:distant,timestamp:0.62,attitude:q,settings:strict)
+        precondition(!refused.usedAR && !refused.reliable)
+        print("PASS immediate visual cold start with strict verification, existing frame protected")
+
+        // A flat initial scene gives no lateral constraints. The camera
+        // acquires a second wall and floor around the edge of the view.
+        var structured = wall
+        structured.points = wall.points.map { p in
+            let distance = min(1, p.x > 0 ? 1.02/p.x : 1, p.y < 0 ? -0.83/p.y : 1)
+            return p*distance
+        }
+        let corner = Tracker()
+        nav.policy = .geometry
+        for i in 0...60 { corner.ingest(reading(i)) }
+        _ = corner.estimate(grid:wall,arPose:nil,timestamp:0.6,attitude:q,settings:nav)
+        var acquired = false
+        for i in 61...80 {
+            corner.ingest(reading(i))
+            let result = corner.estimate(grid:structured,arPose:nil,timestamp:Double(i)/100,
+                                         attitude:q,settings:nav)
+            if result.reliable && result.label == "惯性＋深度重捕" { acquired = true }
+        }
+        precondition(acquired)
+        print("PASS recovery when new wall and floor enter a flat view")
     }
 }

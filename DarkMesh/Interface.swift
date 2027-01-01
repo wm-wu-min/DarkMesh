@@ -440,6 +440,13 @@ struct Interface: View {
                 HStack { Text(s.warning); Image(systemName: denied ? "gearshape" : "arrow.clockwise") }
                     .font(.caption).foregroundStyle(amber).padding(10).panel()
             }
+        } else if s.resumeAR && o.navigation.policy == .geometry && !inMap {
+            Button {
+                model.options.navigation.policy = .hybrid
+            } label: {
+                Label("视觉追踪可用 · 切回自动融合",systemImage:"viewfinder")
+                    .font(.caption).foregroundStyle(amber).padding(10).panel()
+            }
         } else if o.mode == .night && o.tuning.source == .model && !s.reliable && !s.inertialCapture {
             Text("仅模型 · 定位不稳，暂停更新").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if s.capacityReached && s.notice.isEmpty {

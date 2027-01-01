@@ -57,6 +57,8 @@ DarkMesh 是一款在 iPhone 上离线运行的空间扫描工具。它把 LiDAR
 
 **极暗环境和漂移** · 打开「高级调节 → 定位与极暗环境」。室内默认使用自动融合，视觉追踪正常时历史点云匹配待命。深度惯性用实测表面同步估算位移和小幅航向偏差。看到「定位弱」时，先缓慢回看扫过的墙角或桌椅。可以开启「严格核验后写图」和定位详情。室外可选系统位置辅助，仅用于长距离水平漂移校核。[曝光、传感器和定位说明](docs/guide.zh-CN.md#低照度和中断)
 
+**短距离移动** · 开始时静止约半秒，让手机校准加速度偏差。短暂失配时用姿态和加速度预测位移，在预测位置附近搜索深度特征，后置还可结合图像纹理。「仅预览」暂停写图。「深度辅助」在多帧深度一致后允许补扫，但不删除旧物体或续写路径。推算默认最多 1.5 秒、累计 1 米。只对着平墙时仍可能失去横向位置。若出现「视觉追踪可用」，可一键切回自动融合。
+
 **复扫更新旧物体** · 在「扫描 → 图层」或「设置 → 主动扫描」切换，默认开启。打开时，如果新视角在旧物体位置测到更远的表面且相邻深度一致，移除已腾空位置的旧点和相连三角面。关闭时，新扫描叠加到已有地图。两者均受记忆时限和容量限制。遮挡、缺失深度和视野外区域不作为删除证据。可撤销上一轮扫描。
 
 ## 从源码安装
@@ -108,6 +110,7 @@ xcrun devicectl list devices
 | 环节 | 源码 | 方法 |
 | --- | --- | --- |
 | 深度与位姿 | [Depth](DarkMesh/Depth.swift) · [Tracking](DarkMesh/Tracking.swift) | 相机内参反投影、无效深度过滤、ARKit 追踪、Core Motion 姿态约束与点到平面配准 |
+| 短时推算 | [Inertial](DarkMesh/Inertial.swift) · [DepthLandmarks](DarkMesh/DepthLandmarks.swift) · [VisualSeed](DarkMesh/VisualSeed.swift) | 静止校准、速度与位移积分、局部深度特征和图像纹理交叉核验 |
 | 跨镜头对齐 | [Alignment](DarkMesh/Alignment.swift) · [选点界面](DarkMesh/AlignmentView.swift) | 三点刚体配准、局部迭代细化、误差与重叠检查 |
 | 空间融合 | [Fusion](DarkMesh/Fusion.swift) · [MemoryPressure](DarkMesh/MemoryPressure.swift) | 后置 2.5 cm、前置 3 mm 体素加权融合、深度跳变过滤、历史冲突清理、固定容量合并或按内存余量回收 |
 | 定位辅助 | [MapRelock](DarkMesh/MapRelock.swift) · [OutdoorAid](DarkMesh/OutdoorAid.swift) · [ExposureControl](DarkMesh/ExposureControl.swift) | 回看历史点云、室外水平漂移校核、低光与手动曝光 |

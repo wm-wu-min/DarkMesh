@@ -290,7 +290,7 @@ final class Tracker {
     var calibrated:Bool { inertia.calibrated }
     var stationary:Bool { inertia.stationary }
     var displacement:Float { simd_length(inertia.delta) }
-    func calibrate() { inertia = Inertial(); supportedStreak = 0 }
+    func calibrate() { inertia = Inertial(); supportedStreak = 0; secondary = nil }
     func ingest(_ sample:MotionReading) { inertia.ingest(sample) }
     #if os(iOS)
     private let imu = Attitudes()
@@ -310,6 +310,13 @@ final class Tracker {
     private var pendingAR: M4?
     private var pendingCount = 0
     private var depthSinceAR = false
+    // This observation never drives a geometry-only pose. It tracks whether
+    // ARKit stayed in the same frame if the operator later changes policy.
+    private var observedAR: (pose:M4, attitude:Q, time:Double)?
+    private var previousPolicy: TrackingPolicy?
+    var canResumeAR: Bool { observedAR != nil && worldFromAR != nil }
+    private var secondary: Keyframe?
+    private var established = false
 
     private var velocity = V3.zero
     private var lastEstimate:Double?
@@ -324,6 +331,7 @@ final class Tracker {
 
     func stop() {
         calibrate()
+        observedAR = nil
         #if os(iOS)
         imu.stop()
         visual = VisualSeed()
@@ -339,6 +347,8 @@ final class Tracker {
 
     func reset(worldFromAR: simd_float4x4? = nil) {
         calibrate()
+        established = worldFromAR != nil
+        observedAR = nil
         #if os(iOS)
         visual = VisualSeed()
         usedVisual = false
@@ -375,6 +385,8 @@ final class Tracker {
 
     // Only a verified map registration may install a new geometric keyframe.
     func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf) {
+        established = true
+        observedAR = nil; secondary = nil
         depthSinceAR = true
         inertia.anchor(time:timestamp,measuredVelocity:nil)
         pose = recovered
@@ -405,6 +417,14 @@ final class Tracker {
     func estimate(grid:DepthGrid,arPose:simd_float4x4?,timestamp:Double,attitude:simd_quatf?,
                   settings:NavigationSettings = NavigationSettings(),
                   acceleration:SIMD3<Float>? = nil,visualDelta:SIMD3<Float>? = nil) -> TrackingResult {
+        // A single depth fit can set lastGood before strict verification
+        // ever publishes a pose. An uncommitted cold-start frame must not
+        // strand a healthy AR session behind a failed depth registration.
+        if !established, settings.policy != .geometry, arPose != nil, worldFromAR == nil, lastGood != nil {
+            key = nil; secondary = nil; history.removeAll()
+            worldFromIMU = nil; lastGood = nil; depthSinceAR = false
+            velocity = .zero; goodStreak = 0; supportedStreak = 0
+        }
         let before = translation(pose)
         let dt = Float(timestamp - (lastGood ?? timestamp))
         featureSource = ""
@@ -419,14 +439,32 @@ final class Tracker {
         // A previously bound AR world can restore the basis after a restart.
         // In geometry mode no subsequent visual poses drive the solution.
         let restoreBasis = worldFromAR != nil && worldFromIMU == nil
+        var transfer = false
+        if let last = observedAR, let arPose, let attitude {
+            let interval = Float(timestamp-last.time)
+            let arTurn = Q(last.pose).inverse * Q(arPose)
+            let gyroTurn = last.attitude.inverse * attitude
+            let continuous = interval > 0 && interval < 0.12 &&
+                simd_distance(last.pose[3],arPose[3]) < 0.012 + 2.6*interval &&
+                simd_angleBetween(arTurn,gyroTurn) < 0.055
+            transfer = continuous && previousPolicy == .geometry && settings.policy != .geometry && worldFromAR != nil
+            observedAR = continuous && !transfer ? (arPose,attitude,timestamp) : nil
+        } else { observedAR = nil }
         var result = solve(grid:grid,arPose:settings.policy == .geometry && !restoreBasis ? nil : arPose,
                            timestamp:timestamp,attitude:attitude,guess:guess,settings:settings,
-                           imageStep:useImage ? imageStep : nil,drift:drift)
+                           imageStep:useImage ? imageStep : nil,drift:drift,transfer:transfer)
         lastEstimate = timestamp
+        previousPolicy = settings.policy
         if result.reliable {
             supportedStreak = 0
+            secondary = nil
             if settings.policy == .geometry, let arPose {
                 worldFromAR = result.pose * arPose.inverse
+                if let attitude { observedAR = (arPose,attitude,timestamp) }
+            } else if result.usedAR, let arPose, let attitude {
+                // Carry the last visual anchor into geometry-only mode even
+                // when the very first depth frame there is degenerate.
+                observedAR = (arPose,attitude,timestamp)
             }
             if dt > 0.001 && dt < 0.12 {
                 let v = (translation(result.pose)-before)/dt
@@ -443,17 +481,26 @@ final class Tracker {
         } else {
             goodStreak = 0
             supportedStreak = result.supported ? min(4,supportedStreak+1) : 0
+            // A previously flat view can acquire useful structure during a
+            // brief motion. Keep a second measured view, without extending
+            // the inertial timeout. A full geometric fit must confirm it.
+            if !result.supported { secondary = nil }
+            else if supportedStreak >= 2 && dt < 0.65 && simd_length(guess) < 0.20 &&
+                        timestamp - (secondary?.time ?? -.infinity) > 0.12 {
+                secondary = Keyframe(grid:grid,pose:result.pose,time:timestamp)
+            }
             if result.supported && supportedStreak < (settings.strict ? 3 : 2) {
                 result.supported = false
                 result.label = "惯性推算 · 深度核验中"
             }
             if dt > 0.12 { velocity = .zero }
         }
+        if result.reliable || result.supported { established = true }
         return result
     }
 
     private func solve(grid:DepthGrid, arPose:M4?, timestamp:Double,attitude:Q?,
-                       guess:V3, settings:NavigationSettings, imageStep:V3?, drift:V3?) -> TrackingResult {
+                       guess:V3, settings:NavigationSettings, imageStep:V3?, drift:V3?, transfer:Bool) -> TrackingResult {
         lastAttitude = attitude
         let dt = Float(max(0, timestamp - (lastGood ?? timestamp)))
         let step = max(min(0.35, 0.045 + dt * 2.8),drift.map { simd_length($0)+0.06 } ?? 0)
@@ -463,7 +510,7 @@ final class Tracker {
             var candidate = alignment * arPose
             let displacement = simd_distance(previous, translation(candidate))
             let turn = simd_angleBetween(Q(pose), Q(candidate))
-            let jump = lastGood != nil && (displacement > step || turn > min(1.0, 0.18 + dt * 9))
+            let jump = !transfer && lastGood != nil && (displacement > step || turn > min(1.0, 0.18 + dt * 9))
             if jump {
                 if let pendingAR,
                    simd_distance(translation(candidate), translation(pendingAR)) < 0.1,
@@ -480,7 +527,7 @@ final class Tracker {
             // A recovered AR world can be internally stable but offset by
             // less than one allowed motion step. Bind it to a simultaneous
             // depth observation before writing in that coordinate frame.
-            if settings.policy != .visual, lastGood != nil, worldFromIMU != nil,
+            if !transfer, settings.policy != .visual, lastGood != nil, worldFromIMU != nil,
                depthSinceAR || jump || displacement > 0.025 + min(dt,0.1)*1.35 {
                 if let key, let attitude, let worldFromIMU,
                    let match = key.match(grid,rotation:worldFromIMU*attitude,guess:previous+guess,maxStep:min(step,0.15)),
@@ -495,7 +542,7 @@ final class Tracker {
                     return TrackingResult(pose:pose,reliable:false,quality:0.2,label:"跳变 · 等待匹配")
                 }
             }
-            if jump {
+            if jump || transfer {
                 history.removeAll()
             }
             depthSinceAR = false
@@ -547,6 +594,14 @@ final class Tracker {
         let relative = basis.inverse*rotation
         let origin = translation(key.pose)
         let relativeGuess = basis.inverse.act(previous+guess-origin)
+        if (result?.1 ?? 0) < minimum, let secondary, let drift, timestamp-secondary.time <= 0.15,
+           let recent = secondary.match(grid,rotation:rotation,guess:previous+drift,maxStep:0.026),
+           recent.1 >= max(0.59,minimum), simd_angleBetween(recent.2,rotation) < 0.015,
+           DepthLandmarks.overlap(reference:key.grid,current:grid,rotation:relative,
+                offset:basis.inverse.act(recent.0-origin),strict:settings.strict) {
+            result = recent
+            featureSource = "惯性＋深度重捕"
+        }
         if (result?.1 ?? 0) < max(minimum,0.52), settings.landmarks,
            let match = DepthLandmarks.match(reference:key.grid,current:grid,rotation:relative,guess:relativeGuess) {
             let point = origin+basis.act(match)
@@ -606,7 +661,7 @@ final class Tracker {
         self.worldFromIMU = simd_normalize(orientation * attitude.inverse)
         depthSinceAR = true
         lastGood = timestamp
-        if simd_distance(translation(key.pose), location) > 0.09 ||
+        if secondary != nil || simd_distance(translation(key.pose), location) > 0.09 ||
             simd_angleBetween(Q(key.pose), orientation) > 0.19 || confidence < 0.46 {
             if settings.localHistory && timestamp - (history.last?.time ?? -.infinity) > 0.5 {
                 history.append(key)

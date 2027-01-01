@@ -15,6 +15,6 @@ INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
 CODE_SIGN_STYLE = Automatic
 MARKETING_VERSION = 1.0
-CURRENT_PROJECT_VERSION = 16
+CURRENT_PROJECT_VERSION = 19
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = 系统配对通道不可用时，使用本地 Wi-Fi 在手机和已授权手表之间传输加密取景和快门指令。
 INFOPLIST_FILE = WatchInfo.plist

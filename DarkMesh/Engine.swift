@@ -25,6 +25,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var memory = MemoryPressure()
     private var lastSpaceRead = -Double.infinity
     private var depthCount = 0, depthStart:Double = 0
+    private var lastStablePose:Double = 0
     private var warningSubscription: AnyCancellable?
     private var budget: Int { o.dynamicCapacity ? Fusion.pointLimit : o.pointBudget }
     private var direct: DirectCapture?
@@ -201,6 +202,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         cancelRelock()
         localReliable = false; trackingEpoch += 1
         stats.tracking = label; stats.reliable = false; stats.quality = 0
+        stats.resumeAR = false
         scene.inertialPreview = false; scene.inertialCapture = false; stats.inertialCapture = false
         depthCount = 0; depthStart = 0; stats.depthHz = 0
         stats.guideBearing = nil
@@ -422,6 +424,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         scene.inertialPreview = result.estimated && !readOnly && !stats.singleFrame
         scene.inertialCapture = scene.inertialPreview && result.supported && validCount >= 96
         stats.inertialCapture = scene.inertialCapture
+        if result.reliable || result.supported { lastStablePose = now }
+        stats.resumeAR = nav.policy == .geometry && tracker.canResumeAR && !readOnly &&
+            now-lastStablePose > 0.65 && !stats.singleFrame && !result.verifying
         stats.trackingDetail = cameraInfo + (validCount < 50 ? " · 深度不足" : scene.inertialCapture ? " · 仅追加" : result.reliable ? "" : " · 暂停写图")
         stats.inertialStatus = !nav.acceleration ? "惯性推算关闭" : !tracker.calibrated ? "请静止约 0.5 秒校准" :
             (tracker.stationary ? "已校准 · 静止" : "已校准 · 运动") +
@@ -656,9 +661,12 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private func apply(_ value: Options) {
         let old = o
         scene.options = value
-        if old.navigation.acceleration != value.navigation.acceleration || old.navigation.policy != value.navigation.policy {
+        if old.navigation.acceleration != value.navigation.acceleration {
             tracker.calibrate()
+        }
+        if old.navigation.acceleration != value.navigation.acceleration || old.navigation.policy != value.navigation.policy {
             scene.inertialCapture = false; scene.inertialPreview = false; stats.inertialCapture = false
+            stats.resumeAR = false
         }
         if old.navigation != value.navigation || old.mode != value.mode { cancelRelock() }
         if running && old.navigation.magnetic != value.navigation.magnetic {

@@ -211,6 +211,7 @@ struct Options: Codable, Equatable {
     }
 }
 struct Stats {
+    var resumeAR = false
     var inertialCapture = false
     var depthHz = 0, depthSize = "", inertialStatus = "等待运动数据"
     var singleFrame = false

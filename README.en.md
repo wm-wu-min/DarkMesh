@@ -54,7 +54,9 @@ If WatchConnectivity is unavailable, the watch tries a local Wi-Fi connection. K
 
 ## Tracking and limits
 
-ARKit supplies scene depth and world tracking. If depth drops out, DarkMesh can attempt direct LiDAR capture. A motion-constrained point-to-plane registration step estimates translation when visual tracking is limited. Single planes, low overlap and fast motion can make that estimate ambiguous. The app suspends map and path writes for unreliable poses. It does not guarantee drift-free tracking in total darkness.
+ARKit supplies scene depth and world tracking. If depth drops out, DarkMesh can attempt direct LiDAR capture. A motion-constrained point-to-plane registration step estimates translation and small yaw corrections. Single planes, low overlap and fast motion can make that estimate ambiguous. Drift-free tracking in total darkness is not guaranteed.
+
+Hold still for about half a second to calibrate acceleration bias. During brief tracking gaps, the app integrates gravity-compensated motion, checks local depth patches and can match rear-camera texture against metric depth. Inertial preview alone cannot write a map. Consecutive depth checks across multiple regions permit scan updates without clearing displaced objects or recording the path. Prediction is bounded by elapsed time (default 1.5 seconds) and one metre of estimated travel. The depth input rate in Hz and render FPS are displayed separately.
 
 Under **高级调节 → 定位与极暗环境**, choose automatic fusion, depth with inertial tracking, or ARKit. Geometry can correct small heading errors while estimating translation. Normal visual tracking keeps the historical matcher on standby. A return from depth tracking checks simultaneous geometry for a shift in the AR coordinate frame. Enable strict checks to require three consecutive reliable estimates. Low-light compensation and manual exposure depend on camera support. Outdoor assistance optionally uses foreground Core Location fixes to check slow horizontal drift over longer distances. Projects do not contain geographic coordinates.
 

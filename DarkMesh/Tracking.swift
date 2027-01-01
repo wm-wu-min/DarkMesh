@@ -334,6 +334,46 @@ private struct Keyframe {
     }
 }
 
+/// Verify a camera that is once again tracking in the same AR session.
+/// The persistent world anchor supplies the absolute reference. New depth
+/// pairs only verify local motion, never establish the old origin by themselves.
+private struct VisualRejoin {
+    private var frame:Keyframe?
+    private var attitude:Q?
+    private var previous:(pose:M4, attitude:Q, time:Double)?
+    private var confirmations = 0
+    var checking:Bool { confirmations > 0 }
+
+    mutating func observe(_ grid:DepthGrid, at candidate:M4, imu:Q, time:Double,
+                          strict:Bool) -> Bool {
+        if let last = previous {
+            let dt = time-last.time
+            let gyroDelta = last.attitude.inverse * imu
+            let arDelta = Q(last.pose).inverse * Q(candidate)
+            if dt <= 0 || dt > 0.12 ||
+                simd_distance(last.pose[3],candidate[3]) > 0.012 + 1.4*Float(dt) ||
+                simd_angleBetween(gyroDelta,arDelta) > 0.025 {
+                self = VisualRejoin()
+            }
+        }
+        previous = (candidate,imu,time)
+        if let reference = frame, let start = attitude {
+            guard time-reference.time >= 0.12 else { return false }
+            let relative = reference.pose.inverse * candidate
+            guard simd_angleBetween(Q(relative),start.inverse*imu) < 0.025,
+                  DepthLandmarks.overlap(reference:reference.grid,current:grid,rotation:Q(relative),
+                                         offset:translation(relative),strict:strict) else {
+                self = VisualRejoin()
+                return false
+            }
+            confirmations += 1
+        }
+        frame = Keyframe(grid:grid,pose:candidate,time:time)
+        attitude = imu
+        return confirmations >= (strict ? 4 : 3)
+    }
+}
+
 /// Call on one capture queue. Clients must gate map and route writes on reliable.
 final class Tracker {
     private var inertia = Inertial()
@@ -369,6 +409,10 @@ final class Tracker {
     // ARKit stayed in the same frame if the operator later changes policy.
     private var observedAR: (pose:M4, attitude:Q, time:Double)?
     private var previousPolicy: TrackingPolicy?
+    private var rejoin = VisualRejoin()
+    private(set) var resumedFromAnchor = false
+    private(set) var recoveryStatus = ""
+    private(set) var rejoinCount = 0
     private var dim = false
     private var lastDimCorrection = -Double.infinity
     private var dimBasis: Q?
@@ -396,6 +440,7 @@ final class Tracker {
     func stop() {
         calibrate()
         dimBasis = nil; dim = false
+        rejoin = VisualRejoin(); recoveryStatus = ""
         observedAR = nil
         #if os(iOS)
         imu.stop()
@@ -413,6 +458,7 @@ final class Tracker {
     func reset(worldFromAR: simd_float4x4? = nil) {
         calibrate()
         dimBasis = nil; dim = false; lastDimCorrection = -.infinity
+        rejoin = VisualRejoin(); recoveryStatus = ""; rejoinCount = 0
         established = worldFromAR != nil
         observedAR = nil
         #if os(iOS)
@@ -435,7 +481,7 @@ final class Tracker {
 
     #if os(iOS)
     func update(grid:DepthGrid,arPose:simd_float4x4?,timestamp:Double,front:Bool,
-                image:CVPixelBuffer?,settings:NavigationSettings,dark:Bool = false) -> TrackingResult {
+                image:CVPixelBuffer?,settings:NavigationSettings,dark:Bool = false, anchorPose:simd_float4x4? = nil) -> TrackingResult {
         let motion = imu.at(timestamp,integrating:&inertia)
         let attitude = motion.map { front ? $0.0 * Q(angle:.pi,axis:[1,0,0]) : $0.0 }
         var measured:V3?
@@ -445,21 +491,26 @@ final class Tracker {
         } else { visual = VisualSeed() }
         usedVisual = measured != nil && lastGood != nil && lastGood == lastEstimate && arPose == nil
         return estimate(grid:grid,arPose:arPose,timestamp:timestamp,attitude:attitude,
-                        settings:settings,acceleration:motion?.1,visualDelta:measured,dark:dark)
+                        settings:settings,acceleration:motion?.1,visualDelta:measured,dark:dark,anchorPose:anchorPose)
     }
     #endif
 
     // Only a verified map registration may install a new geometric keyframe.
-    func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf) {
+    func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf,
+                arPose:simd_float4x4? = nil) {
+        rejoin = VisualRejoin()
         dimBasis = nil; lastDimCorrection = -.infinity
         velocityReference = nil; lastReverse = -.infinity
         established = true
         observedAR = nil; secondary = nil
-        depthSinceAR = true
         inertia.anchor(time:timestamp,measuredVelocity:nil)
         pose = recovered
         worldFromIMU = Q(pose)*attitude.inverse
-        worldFromAR = nil
+        // These observations must belong to exactly the same capture.
+        // Keep their transform even when the next view is a single plane.
+        worldFromAR = arPose.map { recovered * $0.inverse }
+        depthSinceAR = arPose == nil
+        if dim && arPose != nil { dimBasis = worldFromIMU }
         key = Keyframe(grid:grid,pose:pose,time:timestamp)
         history.removeAll()
         velocity = .zero; lastGood = timestamp; goodStreak = 0
@@ -484,9 +535,12 @@ final class Tracker {
 
     func estimate(grid:DepthGrid,arPose:simd_float4x4?,timestamp:Double,attitude:simd_quatf?,
                   settings:NavigationSettings = NavigationSettings(),
-                  acceleration:SIMD3<Float>? = nil,visualDelta:SIMD3<Float>? = nil,dark:Bool = false) -> TrackingResult {
+                  acceleration:SIMD3<Float>? = nil,visualDelta:SIMD3<Float>? = nil,dark:Bool = false,
+                  anchorPose:simd_float4x4? = nil) -> TrackingResult {
+        resumedFromAnchor = false; recoveryStatus = ""
         let guardActive = dark && settings.darkChecks && settings.policy != .visual
         if dim != guardActive || previousPolicy != settings.policy {
+            rejoin = VisualRejoin()
             velocityReference = nil; lastReverse = -.infinity
             dimBasis = guardActive && previousPolicy == settings.policy && !depthSinceAR ? worldFromIMU : nil
             lastDimCorrection = -.infinity
@@ -529,6 +583,28 @@ final class Tracker {
         var result = solve(grid:grid,arPose:settings.policy == .geometry && !restoreBasis ? nil : arPose,
                            timestamp:timestamp,attitude:attitude,guess:guess,settings:settings,
                            imageStep:useImage ? imageStep : nil,drift:drift,transfer:transfer)
+        // ARKit can report normal long after the old geometric keyframe
+        // left the field of view. Do not require that same ICP to succeed
+        // forever, or bind an arbitrary AR origin to an existing map.
+        if !result.reliable, !result.supported, established, dt > 0.32,
+           settings.policy != .geometry, let arPose, let attitude, let base = worldFromIMU {
+            recoveryStatus = "请对准已扫区域"
+            if !dark, let candidate = anchorPose,
+               simd_distance(candidate[3],pose[3]) <= 0.45,
+               simd_angleBetween(Q(candidate),base*attitude) < 0.10 {
+                if rejoin.observe(grid,at:candidate,imu:attitude,time:timestamp,strict:settings.strict) {
+                    relock(grid:grid,pose:candidate,timestamp:timestamp,attitude:attitude,arPose:arPose)
+                    rejoinCount += 1; resumedFromAnchor = true
+                    recoveryStatus = "锚点复位"
+                    // No writes on the rebinding frame. The next estimate
+                    // must also pass the normal strict streak if enabled.
+                    result = TrackingResult(pose:candidate,reliable:false,quality:0.55,
+                                            label:"已找回视觉锚点",usedAR:true,verifying:true)
+                } else if rejoin.checking {
+                    recoveryStatus = "保持平稳 · 核验视觉锚点"
+                }
+            } else { rejoin = VisualRejoin() }
+        } else { rejoin = VisualRejoin() }
         lastEstimate = timestamp
         previousPolicy = settings.policy
         if result.reliable {

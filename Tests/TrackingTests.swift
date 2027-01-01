@@ -1,5 +1,5 @@
 // Standalone macOS checks. Synthetic rays never enter the app target.
-// swiftc -O DarkMesh/{Types,ExposureControl,Inertial,DepthLandmarks,Tracking}.swift Tests/TrackingTests.swift -o /tmp/dm-track && /tmp/dm-track
+// swiftc -O DarkMesh/{Types,ExposureControl,Inertial,DepthLandmarks,Tracking,Fusion}.swift Tests/TrackingTests.swift -o /tmp/dm-track && /tmp/dm-track
 import Foundation
 import simd
 
@@ -305,7 +305,95 @@ enum TrackingTests {
         precondition(track.calibrated && accepted >= 100 && worst < 0.01)
     }
 
+    static func fusionRecovery() {
+        var options = NavigationSettings()
+        options.strict = true
+        var old = fixture()
+        old.intrinsics = [92,92,64,48]
+        var wall = fixture(wall:true)
+        wall.intrinsics = old.intrinsics
+        var other = wall
+        other.points = wall.points.map { $0*0.65 }
+        var local = matrix_identity_float4x4
+        local[3] = SIMD4(0.6,-0.1,0.3,1)
+        var ar = matrix_identity_float4x4
+        ar[3] = SIMD4(3,1,-1,1)
+        var candidate = local
+        candidate[3].x += 0.045
+
+        // A confirmed map registration and a simultaneous AR capture can
+        // bind directly. The next depth frame alone cannot solve a wall.
+        let paired = Tracker()
+        paired.relock(grid:old,pose:local,timestamp:0,attitude:identity,arPose:ar)
+        var next = ar
+        next[3].x += 0.045
+        for i in 1...4 {
+            let value = paired.estimate(grid:wall,arPose:next,timestamp:Double(i)/30,attitude:identity,settings:options)
+            precondition(value.usedAR && value.reliable == (i >= 3))
+            precondition(simd_distance(value.pose[3],candidate[3]) < 0.0001)
+        }
+        // Reproduce Build 21: a successful depth-only relock followed by
+        // normal, unbound AR frames outside the old keyframe's coverage.
+        for rate in [30,60] {
+            let track = Tracker()
+            let map = Fusion()
+            old.triangles = [0,128,1]
+            wall.triangles = [12158,12286,12159]
+            map.integrate(old,pose:local,time:0,range:5,policy:.accumulate)
+            let initial = map.count
+            precondition(initial > 0 && map.geometry().indices.count == 3)
+            track.relock(grid:old,pose:local,timestamp:0,attitude:identity)
+            for i in 1...rate {
+                let v = track.estimate(grid:wall,arPose:next,timestamp:Double(i)/Double(rate),
+                                       attitude:identity,settings:options)
+                precondition(!v.reliable && !v.supported && track.worldFromAR == nil)
+            }
+            var rebound = 0, writes = 0
+            for i in 1...rate {
+                let time = 1+Double(i)/Double(rate)
+                let v = track.estimate(grid:wall,arPose:next,timestamp:time,attitude:identity,
+                                       settings:options,anchorPose:candidate)
+                if track.resumedFromAnchor {
+                    rebound = i
+                    precondition(v.verifying && !v.reliable && !v.supported)
+                }
+                if v.reliable {
+                    precondition(rebound > 0 && i >= rebound+3 && v.usedAR)
+                    precondition(simd_distance(v.pose[3],candidate[3]) < 0.0001)
+                    map.integrate(wall,pose:v.pose,time:Float(time),range:5,policy:.accumulate)
+                    writes += 1
+                } else if writes == 0 { precondition(map.count == initial) }
+            }
+            precondition(map.count > initial && map.geometry().indices.count == 6)
+            precondition(map.overlap(old,pose:local,range:5) == 1)
+            precondition(map.overlap(wall,pose:candidate,range:5) == 1)
+            print("PASS old mesh retained, added measured surface",initial,"to",map.count)
+            precondition(writes > rate/4 && track.rejoinCount == 1)
+            print("PASS recovered after lost AR binding Hz / rebind frame / eligible",rate,rebound,writes)
+        }
+        // The anchor does not bypass policy, bad depth, excessive
+        // displacement, a mismatched heading or interrupted measurements.
+        for failure in 0..<7 {
+            let track = Tracker()
+            track.relock(grid:old,pose:local,timestamp:0,attitude:identity)
+            var nav = options
+            if failure == 0 { nav.policy = .geometry }
+            for i in 1...65 {
+                var seed = candidate
+                if failure == 1 { seed[3].x += 1 }
+                if failure == 2 { seed *= simd_float4x4(simd_quatf(angle:0.28,axis:V(0,1,0))) }
+                let rays = failure == 3 && (i/4)%2 == 0 ? other : wall
+                let pose = failure == 4 && i%9 == 0 ? nil : next
+                let v = track.estimate(grid:rays,arPose:pose,timestamp:Double(i)/30,attitude:identity,
+                    settings:nav,dark:failure == 5,anchorPose:failure == 6 && i%8 == 0 ? nil : seed)
+                precondition(!v.reliable && track.worldFromAR == nil)
+            }
+        }
+        print("PASS no blind origin reset, stale or conflicting anchor ignored")
+    }
+
     static func main() {
+        fusionRecovery()
         darkMotion()
         reverseDepth()
         darkFusion()

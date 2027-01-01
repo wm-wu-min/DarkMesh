@@ -26,12 +26,19 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var depthFrames = 0, reverseFrames = 0, previewFrames = 0
     private var peakDifference:Float = 0
     private var mapCheck = MapRelock()
+    private var verifyingVisualSeed = false
     private var mapJob: UUID?
     private var lastMatch = -Double.infinity
     private var memory = MemoryPressure()
     private var lastSpaceRead = -Double.infinity
     private var depthCount = 0, depthStart:Double = 0
     private var lastStablePose:Double = 0
+    // A session-local reference independent of route recording. Never
+    // interpret an anchor restored from another session as this reference.
+    private var recoveryAnchor:(id:UUID, local:simd_float4x4)?
+    private var currentAR:simd_float4x4?
+    private var visualEpoch = 0
+    private var pairedRelocks = 0
     private var warningSubscription: AnyCancellable?
     private var budget: Int { o.dynamicCapacity ? Fusion.pointLimit : o.pointBudget }
     private var direct: DirectCapture?
@@ -190,7 +197,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) check=\(stats.depthCheck) rays=\(trackingValid)/\(trackingSamples) dim=\(dimFrames) fit=\(fitFrames) corrected=\(corrections) held=\(held) depthOK=\(depthFrames) reverse=\(reverseFrames) preview=\(previewFrames) peakMM=\(Int(peakDifference.rounded())) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) check=\(stats.depthCheck) rays=\(trackingValid)/\(trackingSamples) dim=\(dimFrames) fit=\(fitFrames) corrected=\(corrections) held=\(held) depthOK=\(depthFrames) reverse=\(reverseFrames) preview=\(previewFrames) peakMM=\(Int(peakDifference.rounded())) arBound=\(tracker.worldFromAR != nil) anchor=\(recoveryAnchor != nil) recovery=\(stats.recovery) rejoined=\(tracker.rejoinCount) pairedRelocks=\(pairedRelocks) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
                 dimFrames = 0; fitFrames = 0; corrections = 0; held = 0; peakDifference = 0
                 depthFrames = 0; reverseFrames = 0; previewFrames = 0
@@ -210,7 +217,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         cancelRelock()
         localReliable = false; trackingEpoch += 1
         stats.tracking = label; stats.reliable = false; stats.quality = 0
-        stats.resumeAR = false
+        stats.resumeAR = false; stats.recovery = ""
+        currentAR = nil; visualEpoch += 1
         scene.inertialPreview = false; scene.inertialCapture = false; stats.inertialCapture = false
         depthCount = 0; depthStart = 0; stats.depthHz = 0
         stats.guideBearing = nil
@@ -243,6 +251,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             stillReference = nil
         }
         if lostLocalReference && !keepingMotion {
+            if let saved = recoveryAnchor, let old = session.currentFrame?.anchors.first(where:{ $0.identifier == saved.id }) {
+                session.remove(anchor:old)
+            }
+            recoveryAnchor = nil
             tracker.reset()
             if scans.count > 0 || passive.count > 0 {
                 if scans.count == 0 { swap(&scans,&passive) }
@@ -359,6 +371,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             @unknown default: visualState = "视觉受限"
             }
         }
+        if pose == nil && currentAR != nil { visualEpoch += 1 }
+        currentAR = pose
         if arCamera == nil { arCamera = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera }
         guard let depth = frame.sceneDepth else {
             let nav = o.navigation
@@ -367,8 +381,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
             stats.trackingDetail = visualState + " · 未收到深度"
             return
         }
+        let reference = recoveryAnchor.flatMap { saved in
+            frame.anchors.first(where:{ $0.identifier == saved.id })?.transform
+        }
         receive(depth.depthMap,depth.confidenceMap,Lens(camera.intrinsics,camera.imageResolution),
-                frame.timestamp,frame.capturedImage,pose)
+                frame.timestamp,frame.capturedImage,pose,reference:reference)
         if let pose, scene.reliable, o.navigation.policy != .geometry, o.record, let original = tracker.worldFromAR,
            !scene.path.isEmpty, frame.timestamp-lastCorrection > 1 {
             let alignment = spaceFromLocal * original
@@ -397,7 +414,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func receive(_ depth: CVPixelBuffer,_ confidence: CVPixelBuffer?,_ lens: Lens,
-                         _ timestamp: Double,_ image: CVPixelBuffer?,_ arPose: simd_float4x4?) {
+                         _ timestamp: Double,_ image: CVPixelBuffer?,_ arPose: simd_float4x4?,
+                         reference:simd_float4x4? = nil) {
         let now = CACurrentMediaTime()
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= 2
         if depthStart == 0 { depthStart = now; depthCount = 0 }
@@ -433,13 +451,33 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                             insufficient:!usingDirect && insufficientFeatures,time:now)
         // Rendering may be reduced to one depth ray in nine. Keep the
         // measured rays for tracking without building a second mesh.
-        let native = dim && step > 1 && width <= 384 && ProcessInfo.processInfo.thermalState != .critical
+        let recovering = !o.front && !usingDirect && nav.policy == .hybrid &&
+            !localReliable && tracker.canRelock && !readOnly
+        let native = (dim || recovering) && step > 1 && width <= 384 && ProcessInfo.processInfo.thermalState != .critical
         let trackingGrid = native ? lens.grid(depth,confidence:confidence,step:1,
             limit:max(o.visibleLimit,o.captureLimit),confidenceFloor:tuning.confidence,raysOnly:true).0 : grid
         trackingSamples = trackingGrid.points.count
         trackingValid = native ? trackingGrid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) } : validCount
+        var anchorPose:simd_float4x4?
+        if !readOnly, let reference, let saved = recoveryAnchor, let arPose {
+            anchorPose = saved.local * reference.inverse * arPose
+        }
         let result = tracker.update(grid:trackingGrid,arPose:arPose,timestamp:timestamp,front:o.front,
-                                    image:!hot ? image : nil,settings:nav,dark:dim)
+                                    image:!hot ? image : nil,settings:nav,dark:dim,anchorPose:anchorPose)
+        if result.reliable && result.usedAR && !readOnly, let arPose, let alignment = tracker.worldFromAR {
+            if recoveryAnchor == nil {
+                let anchor = ARAnchor(name:"DarkMesh.recovery",transform:arPose)
+                session.add(anchor:anchor)
+                recoveryAnchor = (anchor.identifier,result.pose)
+            } else if let reference {
+                recoveryAnchor?.local = alignment * reference
+            }
+        }
+        stats.recovery = readOnly ? "" : tracker.recoveryStatus
+        if tracker.resumedFromAnchor {
+            trackingEpoch += 1
+            print("DarkMesh recovery=anchorVerified strict=\(nav.strict)")
+        }
         if dim {
             dimFrames += 1
             if tracker.adjusted { corrections += 1 }
@@ -496,7 +534,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 if mapJob != nil || lastMatch.isFinite { cancelRelock() }
                 stats.matchStatus = "视觉追踪正常 · 历史匹配待命"
             } else if !result.verifying && trackingValid >= 96 {
-                checkMap(trackingGrid,sourceTime:timestamp,now:now,hot:hot)
+                checkMap(trackingGrid,sourceTime:timestamp,now:now,hot:hot,
+                         arPose:nav.policy == .hybrid ? arPose : nil,
+                         anchorPose:nav.policy == .hybrid ? anchorPose : nil)
             }
         }
         if stats.autoAligning && readOnly && localReliable && validCount >= 80 {
@@ -673,6 +713,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         resetPath()
         session.delegate = nil
         session = ARSession()
+        recoveryAnchor = nil; pairedRelocks = 0; lastStablePose = 0
         direct = nil
         readOnly = false
         initialMap = nil
@@ -1002,6 +1043,7 @@ extension Engine {
         stop(keepingMotion:true)
         session.delegate = nil
         session = ARSession()
+        recoveryAnchor = nil; pairedRelocks = 0; lastStablePose = 0
         initialMap = nil
         tracker.reset()
         routeOrigins.removeAll()
@@ -1134,20 +1176,29 @@ extension Engine {
 
     /// Test the latest measured depth against the accumulated map off the
     /// capture queue. Never apply an answer from a prior layer or camera.
-    private func checkMap(_ grid:DepthGrid,sourceTime:Double,now:Double,hot:Bool) {
+    private func checkMap(_ grid:DepthGrid,sourceTime:Double,now:Double,hot:Bool,
+                          arPose:simd_float4x4?,anchorPose:simd_float4x4?) {
         let weak = !localReliable
         guard mapJob == nil, proposal == nil, !stats.singleFrame, !stats.walking,
               o.mode != .map || scene.firstPerson, fusion.count >= 300,
-              now-lastMatch > (hot ? 1.4 : weak ? 0.36 : 0.75),
+              now-lastMatch > (weak ? (hot ? 0.68 : 0.36) : hot ? 1.4 : 0.75),
               !weak || tracker.canRelock, let attitude = tracker.lastAttitude,
               stats.availableMB > 192 else { return }
         let token = UUID(), epoch = trackingEpoch, layer = fusion
-        let seed = scene.pose, front = o.front, limit = o.captureLimit
+        let captured = scene.pose, front = o.front, limit = o.captureLimit
+        let visualGeneration = visualEpoch
+        // Search around the same-session visual candidate as well as
+        // around the last depth pose. Only a verified map fit may rebase.
+        let visualSeed = weak ? anchorPose.map { spaceFromLocal * $0 } : nil
         let reference = scene.memory.samples
         mapJob = token
         lastMatch = now
         registration.async { [self] in
-            let match = MapRelock.match(grid:grid,range:limit,samples:reference,seed:seed,front:front)
+            let visualMatch = visualSeed.flatMap {
+                MapRelock.match(grid:grid,range:limit,samples:reference,seed:$0,front:front)
+            }
+            let seed = visualMatch == nil ? captured : (visualSeed ?? captured)
+            let match = visualMatch ?? MapRelock.match(grid:grid,range:limit,samples:reference,seed:captured,front:front)
             worker.async { [self] in
                 guard token == mapJob else { return }
                 mapJob = nil
@@ -1155,10 +1206,17 @@ extension Engine {
                       proposal == nil, !stats.walking, !stats.singleFrame,
                       localReliable != weak, o.captureLimit == limit,
                       CACurrentMediaTime()-now < 0.32,
-                      simd_distance(seed[3],scene.pose[3]) < (front ? 0.025 : 0.09),
-                      simd_dot(seed[2],scene.pose[2]) > 0.994 else {
+                      simd_distance(captured[3],scene.pose[3]) < (front ? 0.025 : 0.09),
+                      simd_dot(captured[2],scene.pose[2]) > 0.994,
+                      visualMatch == nil || visualGeneration == visualEpoch else {
                     mapCheck = MapRelock()
                     return
+                }
+                // Two agreeing corrections must use the same coordinate
+                // source. Do not compare an inertial shift with an AR shift.
+                if verifyingVisualSeed != (visualMatch != nil) {
+                    mapCheck = MapRelock()
+                    verifyingVisualSeed = visualMatch != nil
                 }
                 guard let shift = mapCheck.verify(match,seed:seed,time:now,front:front,recovering:weak),
                       let match else {
@@ -1170,8 +1228,16 @@ extension Engine {
                     // fit is still required before a shutter or route write.
                     guard let current = tracker.lastAttitude,
                           abs(simd_dot(current.vector,attitude.vector)) > 0.998 else { return }
+                    var paired:simd_float4x4?
+                    if let arPose {
+                        guard let currentAR, visualGeneration == visualEpoch,
+                              simd_distance(arPose[3],currentAR[3]) < 0.065,
+                              simd_dot(arPose[2],currentAR[2]) > 0.998 else { return }
+                        paired = arPose
+                        pairedRelocks += 1
+                    }
                     tracker.relock(grid:grid,pose:spaceFromLocal.inverse*match.pose,
-                                   timestamp:sourceTime,attitude:attitude)
+                                   timestamp:sourceTime,attitude:attitude,arPose:paired)
                     trackingEpoch += 1
                     stats.matchStatus = "已找回旧区域 · 等待下一帧"
                 } else {

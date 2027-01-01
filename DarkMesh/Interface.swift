@@ -448,6 +448,9 @@ struct Interface: View {
                 Label("视觉追踪可用 · 切回自动融合",systemImage:"viewfinder")
                     .font(.caption).foregroundStyle(amber).padding(10).panel()
             }
+        } else if !s.recovery.isEmpty && !inMap && !s.singleFrame && s.notice.isEmpty {
+            Label(s.recovery,systemImage:"viewfinder")
+                .font(.caption).foregroundStyle(amber).padding(9).panel()
         } else if o.mode == .night && o.tuning.source == .model && !s.reliable && !s.inertialCapture {
             Text("仅模型 · 定位不稳，暂停更新").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if s.capacityReached && s.notice.isEmpty {

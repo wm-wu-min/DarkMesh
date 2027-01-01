@@ -216,7 +216,7 @@ struct Options: Codable, Equatable {
     }
 }
 struct Stats {
-    var depthCheck = ""
+    var depthCheck = "", recovery = ""
     var resumeAR = false
     var inertialCapture = false
     var depthHz = 0, depthSize = "", inertialStatus = "等待运动数据"

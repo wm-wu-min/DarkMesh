@@ -93,7 +93,7 @@ import simd
         let red = MTLClearColorMake(1,0,0,1), green = MTLClearColorMake(0,1,0,1)
 
         func check(_ name:String,_ live:Double?,_ model:Double?,_ expected:SIMD3<Float>,
-                   opacity:SIMD2<Float> = [1,1],camera:Bool = false,relief:Float = 0) {
+                   opacity:SIMD2<Float> = [1,1],camera:Bool = false,relief:Float = 0,night:Bool = false) {
             let command = queue.makeCommandBuffer()!
             func clear(_ color:MTLTexture,_ depth:MTLTexture,_ rgb:MTLClearColor,_ metres:Double?) -> MTLRenderCommandEncoder {
                 let pass = MTLRenderPassDescriptor()
@@ -112,6 +112,7 @@ import simd
             params.layers = [opacity.x,opacity.y,0.68,0.035]
             params.effect.w = camera ? 1 : 0
             params.color.y = relief
+            params.gain.z = night ? 1 : 0
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentBytes(&params,length:MemoryLayout<Params>.stride,index:2)
             for (i,input) in inputs.enumerated() { encoder.setFragmentTexture(input,index:i) }
@@ -138,6 +139,9 @@ import simd
         check("model 1 cm nearer",1.01,1,[0.32,0.68,0])
         check("live occludes model",0.8,1,[1,0,0])
         check("model occludes live",1.2,1,[0,1,0])
+        check("night moved object",1.2,1,[1,0,0],night:true)
+        check("night new foreground",0.8,1,[1,0,0],night:true)
+        check("night agreed layer mixing",1.01,1,[0.32,0.68,0],night:true)
         check("live only",1,0.8,[1,0,0],opacity:[1,0])
         check("model only",0.8,1,[0,1,0],opacity:[0,1])
         check("independent opacity",1,1,[0.16,0.17,0],opacity:[0.5,0.25])

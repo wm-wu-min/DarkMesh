@@ -169,7 +169,10 @@ fragment float4 composeFragment(Film i [[stage_in]],constant Params& u [[buffer(
     if (a<1 && b<1) {
         float delta = metres(a)-metres(b);
         float band = max(0.001f,u.layers.w);
-        weight = mix(u.layers.z,step(0.0f,delta),smoothstep(band,2.0f*band,abs(delta)));
+        // In night vision a measured return supersedes a conflicting
+        // historical surface, including a nearer object that has moved.
+        float outside = u.gain.z > 0.5f ? 0.0f : step(0.0f,delta);
+        weight = mix(u.layers.z,outside,smoothstep(band,2.0f*band,abs(delta)));
     }
     float4 result = live.read(p)*(1-weight)*u.layers.x + model.read(p)*weight*u.layers.y;
     // Premultiplied alpha is composited once, irrespective of mesh overdraw.

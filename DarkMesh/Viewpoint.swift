@@ -68,6 +68,9 @@ struct SceneState {
     var options = Options(), orbit = Orbit(), lens = Lens()
     var live = Geometry(), memory = Geometry()
     var scannerReturns: [SIMD3<Float>] = []
+    var visualCamera:simd_float4x4?
+    var livePose:simd_float4x4?
+    var localNight = false
     var revision = 0, sequence = 0
     var pose = matrix_identity_float4x4, scanView = matrix_identity_float4x4
     var path: [SIMD3<Float>] = []

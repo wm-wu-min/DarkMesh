@@ -10,7 +10,7 @@ case "${1:-all}" in
 esac
 for suite in "${suites[@]}"; do
     case "$suite" in
-        Depth) sources=(DarkMesh/{Types,Depth}.swift Tests/DepthTests.swift);;
+        Depth) sources=(DarkMesh/{Types,Depth,StableDepth,NightFeed}.swift Tests/DepthTests.swift);;
         Tracking) sources=(DarkMesh/{Types,Inertial,DepthLandmarks,Tracking,Fusion}.swift Tests/TrackingTests.swift);;
         Inertial) sources=(DarkMesh/{Types,Inertial,DepthLandmarks,Tracking}.swift Tests/InertialTests.swift);;
         Fusion) sources=(DarkMesh/{Types,Fusion,MemoryPressure,Archive}.swift Tests/FusionTests.swift);;

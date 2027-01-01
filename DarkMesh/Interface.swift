@@ -363,7 +363,7 @@ struct Interface: View {
                 }
             }
             if o.mode == .night && has(.mode) {
-                Text(o.tuning.source.rawValue).foregroundStyle(phosphor)
+                Text(!s.reliable && !s.singleFrame ? "实时深度" : o.tuning.source.rawValue).foregroundStyle(phosphor)
             }
             if scanning && has(.mode) {
                 Text(o.updateMovedObjects ? "复扫更新" : "保留历史").foregroundStyle(phosphor)
@@ -452,7 +452,7 @@ struct Interface: View {
             Label(s.recovery,systemImage:"viewfinder")
                 .font(.caption).foregroundStyle(amber).padding(9).panel()
         } else if o.mode == .night && o.tuning.source == .model && !s.reliable && !s.inertialCapture {
-            Text("仅模型 · 定位不稳，暂停更新").font(.caption).foregroundStyle(amber).padding(8).panel()
+            Text("历史对齐后自动切回模型").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if s.capacityReached && s.notice.isEmpty {
             Text("容量已满 · 保留旧地图，调高容量后补扫").font(.caption).foregroundStyle(amber).padding(8).panel()
         } else if !s.notice.isEmpty || scanning {
@@ -725,7 +725,7 @@ private struct ControlPanel: View {
         WatchNetworkSettings()
         Section("空间与路径") {
             if model.options.tuning.source == .model {
-                Label("仅模型模式持续更新空间",systemImage:"arrow.triangle.2.circlepath")
+                Label("仅模型 · 未对齐时显示实时深度",systemImage:"arrow.triangle.2.circlepath")
                     .font(.footnote).foregroundStyle(.secondary)
             } else { Toggle("空间记忆", isOn: $model.options.memory) }
             Toggle("扫描显示已采集模型", isOn: $model.options.history)

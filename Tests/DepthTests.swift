@@ -1,5 +1,5 @@
 // macOS standalone tests. Synthetic inputs stay out of the application target.
-// xcrun swiftc -O DarkMesh/{Types,ExposureControl,Depth}.swift Tests/DepthTests.swift -o /tmp/dm-depth && /tmp/dm-depth
+// xcrun swiftc -O DarkMesh/{Types,ExposureControl,Depth,StableDepth,NightFeed}.swift Tests/DepthTests.swift -o /tmp/dm-depth && /tmp/dm-depth
 import AVFoundation
 import simd
 
@@ -40,7 +40,51 @@ enum DepthTests {
         }
     }
 
+    static func nightFeed() {
+        let lens = Lens(), owner = NSObject(), feed = NightFeed()
+        let first = depth(40,32) { _,_ in 2 }
+        let second = depth(40,32) { x,y in x == 20 && y == 16 ? .nan : 1 }
+        var settings = Options()
+        settings.tuning.source = .model
+        let identity = matrix_identity_float4x4
+        feed.configure(source:owner,options:settings)
+        func capture(_ buffer:CVPixelBuffer, _ pose:simd_float4x4?) {
+            feed.queue.sync {
+                _ = feed.capture(from:owner,depth:buffer,confidence:nil,lens:lens,image:nil,visual:pose)
+            }
+        }
+        // There is no map worker or AR pose here. Even the model preference
+        // must leave a calibrated, renderable local mesh available.
+        capture(first,nil)
+        guard let a = feed.latest() else { fatalError("No independent depth frame") }
+        precondition(a.measurement.valid == 1280 && a.measurement.hit?.z == -2)
+        precondition(a.geometry.indices.count == 39*31*6)
+        precondition(a.worldView(previous:nil,camera:identity,stamp:a.measurement.stamp,reliable:false) == nil)
+        Thread.sleep(forTimeInterval:0.04)
+        capture(second,nil)
+        guard let b = feed.latest() else { fatalError("No second live frame") }
+        precondition(a.sequence != b.sequence && b.measurement.valid == 1279)
+        precondition(b.geometry.samples[660].position.z.isNaN && !b.geometry.indices.contains(660))
+        precondition(b.geometry.samples[0].position.z == -1 && a.geometry.samples[0].position.z == -2)
+        Thread.sleep(forTimeInterval:0.04)
+        var moved = identity
+        moved[3].x = 0.03
+        capture(first,moved)
+        let c = feed.latest()!
+        let stamp = c.measurement.stamp
+        let valid = c.worldView(previous:identity,camera:identity,stamp:stamp-0.016,reliable:true)
+        precondition(abs((valid?[3].x ?? 0)-0.03) < 0.00001)
+        precondition(c.worldView(previous:identity,camera:identity,stamp:stamp-0.1,reliable:true) == nil)
+        moved[3].x = 1
+        precondition(c.worldView(previous:moved,camera:identity,stamp:stamp-0.015,reliable:true) == nil)
+        feed.configure(source:nil,options:settings)
+        capture(second,nil)
+        precondition(feed.latest() == nil)
+        print("PASS night feed without world tracking, newest depth, unknown rays, stale or jumping history, shutdown")
+    }
+
     static func main() {
+        nightFeed()
         let lens = Lens()
         let plane = depth { _, _ in 2 }
         let (flat, hit) = lens.grid(plane, confidence: nil, step: 1, limit: 2)

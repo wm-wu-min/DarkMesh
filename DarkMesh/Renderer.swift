@@ -129,7 +129,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.wire = SIMD4(o.wireTint.rgb,o.lineWidth)
         u.effect = [map ? 1000 : o.visibleLimit,o.brightness,o.glow,0]
         u.timing = [engine.seconds(now),o.speed,Float(Sweep.allCases.firstIndex(of:o.sweep) ?? 0),0]
-        u.gain = [t.liveGain,t.modelGain,0,t.flash]
+        u.gain = [t.liveGain,t.modelGain,o.mode == .night ? 1 : 0,t.flash]
         u.color = [t.saturation,t.cameraRelief,t.nearHighlight,t.fading]
         u.eye = state.pose[3]
         if o.mode == .night {
@@ -168,14 +168,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         let showLive = o.showsLive && current && t.liveOpacity > 0 && !state.live.samples.isEmpty
         let showModel = o.showsModel && (orbit || ((state.reliable || state.inertialPreview) && current)) &&
             t.modelOpacity > 0 && !state.memory.samples.isEmpty
-        if !o.showsModel || state.memory.samples.isEmpty || (!showModel && memory.revision != state.revision) {
+        if (!o.showsModel && !state.localNight) || state.memory.samples.isEmpty ||
+            (!showModel && memory.revision != state.revision) {
             memory = GPUShape()
         }
         if !o.showsLive { live = GPUShape() }
         let count = (showLive ? 1 : 0) + (showModel ? 1 : 0)
         let w = drawable.texture.width, h = drawable.texture.height
         if let first = layers.first, first.color.width != w || first.color.height != h { layers.removeAll() }
-        if !o.showsLive || !o.showsModel, layers.count == 2 { layers.removeLast() }
+        if (!o.showsLive || !o.showsModel) && !state.localNight && layers.count == 2 { layers.removeLast() }
         while layers.count < count {
             guard let surface = LayerSurface(device,width:w,height:h) else {
                 engine.renderFailure("图层显存不足，请降低画质")
@@ -185,7 +186,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         if showLive {
             live.upload(state.live,state.sequence,device)
+            let globalVP = u.vp, globalEye = u.eye
+            if let pose = state.livePose {
+                u.vp = camera * pose.inverse
+                u.eye = pose[3]
+            }
             drawShape(live,kind:0,surface:layers[0])
+            u.vp = globalVP; u.eye = globalEye
         }
         if showModel {
             memory.upload(state.memory,state.revision,device)
@@ -240,6 +247,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         cmd.present(drawable)
         cmd.addCompletedHandler { [slots] _ in slots.signal() }
         cmd.commit()
+        if showLive && current && state.livePose != nil {
+            engine.night.didPresent(sequence:state.sequence,localOnly:state.localNight)
+        }
         frames += 1
         if now-last >= 0.75 {
             engine.report(Int((Double(frames)/(now-last)).rounded()),orientation)

@@ -987,3 +987,85 @@ final class Tracker {
 private func simd_angleBetween(_ a: Q, _ b: Q) -> Float {
     2 * acos(min(1, abs(simd_dot(a.vector, b.vector))))
 }
+
+// A bounded index of measured night views. Values are copied to the
+// registration queue. They are never rendered as current depth.
+struct NightPlaces {
+    private struct View {
+        let frame:Keyframe
+        let attitude:simd_quatf
+        var left = false
+    }
+    struct Hit {
+        let id:Double
+        let pose:simd_float4x4
+        let points:[SIMD3<Float>]
+    }
+    private var views = [View]()
+    var count:Int { views.count }
+    var hasReturn:Bool { views.contains { $0.left } }
+
+    mutating func remember(_ grid:DepthGrid, pose:simd_float4x4, attitude:simd_quatf, time:Double) {
+        guard grid.width >= 48, grid.height >= 36, grid.points.count == grid.width*grid.height,
+              let k = grid.intrinsics, time - (views.last?.frame.time ?? -.infinity) >= 0.55 else { return }
+        var known = false
+        for i in views.indices {
+            let old = views[i].frame.pose
+            let distance = simd_distance(old[3],pose[3])
+            let turn = simd_angleBetween(Q(old),Q(pose))
+            if distance > 0.48 || turn > 0.60 { views[i].left = true }
+            if distance < 0.22 && turn < 0.26 { known = true }
+        }
+        guard !known else { return }
+        let step = max(1,(max(grid.width,grid.height)+127)/128)
+        let w = grid.width/step, h = grid.height/step
+        var points = [SIMD3<Float>]()
+        points.reserveCapacity(w*h)
+        var valid = 0
+        for y in 0..<h {
+            for x in 0..<w {
+                let p = grid.points[(y*grid.width+x)*step]
+                points.append(p)
+                if p.z.isFinite { valid += 1 }
+            }
+        }
+        guard valid >= max(160,w*h/5) else { return }
+        let small = DepthGrid(width:w,height:h,points:points,triangles:[],intrinsics:k/Float(step))
+        if views.count >= 32 { views.removeFirst() }
+        views.append(View(frame:Keyframe(grid:small,pose:pose,time:time),attitude:attitude))
+    }
+
+    // Find recognizable geometry even if the old position estimate is far
+    // away. Ambiguous repeated structures cannot choose an origin.
+    func recognize(_ grid:DepthGrid, attitude:simd_quatf, time:Double,
+                   lost:Bool, retention:Float) -> Hit? {
+        var winner:(frame:Keyframe, pose:simd_float4x4, score:Float)?
+        for item in views where lost || item.left {
+            let key = item.frame
+            guard time-key.time > (lost ? 0.75 : 2),
+                  retention == 0 || time-key.time <= Double(retention),
+                  simd_angleBetween(item.attitude,attitude) < 0.39 else { continue }
+            let heading = Q(key.pose)*item.attitude.inverse*attitude
+            guard let result = key.match(grid,rotation:heading,guess:translation(key.pose),maxStep:0.17,sparse:true),
+                  result.1 >= 0.60, simd_angleBetween(result.2,heading) < 0.03 else { continue }
+            let pose = rigid(result.2,result.0)
+            let delta = key.pose.inverse * pose
+            guard DepthLandmarks.overlap(reference:key.grid,current:grid,rotation:Q(delta),
+                                         offset:translation(delta),strict:true) else { continue }
+            if let old = winner {
+                if simd_distance(old.pose[3],pose[3]) > 0.08 ||
+                    simd_angleBetween(Q(old.pose),Q(pose)) > 0.04 { return nil }
+                if result.1 <= old.score { continue }
+            }
+            winner = (key,pose,result.1)
+        }
+        guard let winner else { return nil }
+        let old = winner.frame
+        let points = old.grid.points.compactMap { p -> SIMD3<Float>? in
+            guard p.z.isFinite else { return nil }
+            let q = old.pose * SIMD4(p,1)
+            return SIMD3(q.x,q.y,q.z)
+        }
+        return Hit(id:old.time,pose:winner.pose,points:points)
+    }
+}

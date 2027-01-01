@@ -392,7 +392,40 @@ enum TrackingTests {
         print("PASS no blind origin reset, stale or conflicting anchor ignored")
     }
 
+    static func nightReturn() {
+        var places = NightPlaces()
+        var start = fixture()
+        start.intrinsics = [92,92,64,48]
+        let origin = matrix_identity_float4x4
+        places.remember(start,pose:origin,attitude:identity,time:0)
+        precondition(!places.hasReturn)
+        precondition(places.recognize(start,attitude:identity,time:4,lost:false,retention:0) == nil)
+        // Walk away and turn. Revisit the first corner from five centimetres away.
+        let turn = simd_quatf(angle:1,axis:[0,1,0])
+        var away = simd_float4x4(turn)
+        away[3].x = 1.5
+        places.remember(start,pose:away,attitude:turn,time:1)
+        precondition(places.hasReturn)
+        var back = fixture([0.05,0,0])
+        back.intrinsics = start.intrinsics
+        let hit = places.recognize(back,attitude:identity,time:5,lost:false,retention:0)
+        precondition(hit != nil && abs(hit!.pose[3].x-0.05) < 0.006)
+        precondition(places.recognize(back,attitude:identity,time:40,lost:true,retention:30) == nil)
+        precondition(places.recognize(fixture(wall:true),attitude:identity,time:5,lost:true,retention:0) == nil)
+        // Two identical corners at incompatible positions are ambiguous.
+        away = origin; away[3].x = 3
+        places.remember(start,pose:away,attitude:identity,time:6)
+        precondition(places.recognize(back,attitude:identity,time:9,lost:true,retention:0) == nil)
+        for i in 1...42 {
+            away[3].x = 5+Float(i)
+            places.remember(start,pose:away,attitude:identity,time:10+Double(i))
+        }
+        precondition(places.count == 32)
+        print("PASS background return to measured corner, expiry, flat wall, ambiguous views, bounded history")
+    }
+
     static func main() {
+        nightReturn()
         fusionRecovery()
         darkMotion()
         reverseDepth()

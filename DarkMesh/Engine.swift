@@ -23,6 +23,7 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private var insufficientFeatures = false
     private var trackingSamples = 0, trackingValid = 0, dimFrames = 0
     private var fitFrames = 0, corrections = 0, held = 0
+    private var depthFrames = 0, reverseFrames = 0, previewFrames = 0
     private var peakDifference:Float = 0
     private var mapCheck = MapRelock()
     private var mapJob: UUID?
@@ -189,9 +190,10 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) check=\(stats.depthCheck) rays=\(trackingValid)/\(trackingSamples) dim=\(dimFrames) fit=\(fitFrames) corrected=\(corrections) held=\(held) peakMM=\(Int(peakDifference.rounded())) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) check=\(stats.depthCheck) rays=\(trackingValid)/\(trackingSamples) dim=\(dimFrames) fit=\(fitFrames) corrected=\(corrections) held=\(held) depthOK=\(depthFrames) reverse=\(reverseFrames) preview=\(previewFrames) peakMM=\(Int(peakDifference.rounded())) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
                 dimFrames = 0; fitFrames = 0; corrections = 0; held = 0; peakDifference = 0
+                depthFrames = 0; reverseFrames = 0; previewFrames = 0
             }
             publish()
         }
@@ -441,6 +443,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if dim {
             dimFrames += 1
             if tracker.adjusted { corrections += 1 }
+            if result.reliable && !result.usedAR { depthFrames += 1 }
+            if tracker.reversed { reverseFrames += 1 }
+            if result.estimated && !result.supported { previewFrames += 1 }
             if !result.reliable && !result.supported { held += 1 }
             if let mm = tracker.residualMM {
                 fitFrames += 1; peakDifference = max(peakDifference,mm)

@@ -204,7 +204,110 @@ enum TrackingTests {
         print("Dim tracking dropout, conflicting geometry, AR recovery and opt-out passed")
     }
 
+    static func reverseDepth() {
+        // AR never produces a pose. The sparse initial keyframe sees real
+        // parts of three surfaces. The missing rays return as the phone moves.
+        var nav = NavigationSettings()
+        nav.strict = true
+        var start = fixture()
+        start.intrinsics = [92,92,64,48]
+        for y in 0..<96 {
+            for x in 0..<128 where (x/10 + y/9) % 4 != 0 {
+                start.points[y*128+x] = V(repeating:.nan)
+            }
+        }
+        let track = Tracker()
+        track.relock(grid:start,pose:matrix_identity_float4x4,timestamp:0,attitude:identity)
+        var accepted = 0, worst:Float = 0
+        for i in 1...90 {
+            let a = Float(i)*Float.pi/45
+            let pos = V(0.025*(1-cos(a)),0.004*sin(a),0.01*sin(a))
+            let rotation = simd_quatf(angle:0.05*sin(a),axis:V(0,1,0))
+            var full = fixture(pos,rotation)
+            full.intrinsics = start.intrinsics
+            let r = track.estimate(grid:full,arPose:nil,timestamp:Double(i)/60,attitude:rotation,settings:nav,dark:true)
+            if r.reliable {
+                accepted += 1
+                worst = max(worst,simd_distance(r.pose[3],SIMD4(pos,1)))
+            }
+        }
+        print("Sparse to full, no AR / accepted / max m",accepted,worst)
+        precondition(accepted >= 85 && worst < 0.005)
+        let planar = Tracker()
+        var wall = fixture(wall:true)
+        wall.intrinsics = start.intrinsics
+        planar.relock(grid:wall,pose:matrix_identity_float4x4,timestamp:0,attitude:identity)
+        for i in 1...12 {
+            let v = planar.estimate(grid:wall,arPose:nil,timestamp:Double(i)/60,attitude:identity,settings:nav,dark:true)
+            precondition(!v.reliable && !v.supported && !planar.reversed)
+        }
+
+        let still = Tracker()
+        var corner = fixture()
+        corner.intrinsics = start.intrinsics
+        for i in 0...60 {
+            still.ingest(MotionReading(time:Double(i)/100,attitude:identity,acceleration:.zero,rate:0))
+        }
+        still.relock(grid:corner,pose:matrix_identity_float4x4,timestamp:0.6,attitude:identity)
+        let shifted = fixture(V(0.047,0,0))
+        for i in 61...70 {
+            still.ingest(MotionReading(time:Double(i)/100,attitude:identity,acceleration:.zero,rate:0))
+            let suspect = still.estimate(grid:shifted,arPose:nil,timestamp:Double(i)/100,
+                                         attitude:identity,settings:nav,dark:true)
+            precondition(!suspect.reliable && !suspect.supported)
+        }
+        var final:TrackingResult?
+        for i in 71...90 {
+            still.ingest(MotionReading(time:Double(i)/100,attitude:identity,acceleration:.zero,rate:0))
+            final = still.estimate(grid:wall,arPose:nil,timestamp:Double(i)/100,
+                                   attitude:identity,settings:nav,dark:true)
+        }
+        precondition(final?.estimated == false && final?.reliable == false)
+        print("PASS flat-wall rejection, IMU conflict and unsupported overlay timeout")
+    }
+
+    static func darkMotion() {
+        // 100 Hz gravity-compensated acceleration and 60 Hz depth. Hold at
+        // startup, then translate 5 cm and back with gentle yaw. No AR pose.
+        let track = Tracker()
+        var nav = NavigationSettings()
+        nav.strict = true
+        var sample = 0, accepted = 0, worst:Float = 0
+        for frame in 0...120 {
+            let time = 0.6 + Double(frame)/60
+            while Double(sample)/100 <= time {
+                let t = Double(sample)/100
+                let phase = Float(max(0,t-0.6)) * .pi
+                let q = simd_quatf(angle:0.04*sin(phase),axis:[0,1,0])
+                let a:Float = t < 0.6 ? 0 : 0.025 * .pi * .pi * cos(phase)
+                let bias = q.act(V(0.01,0.005,-0.02))
+                track.ingest(MotionReading(time:t,attitude:q,acceleration:bias+V(a,0,0),
+                                           rate:t < 0.6 ? 0 : abs(0.04 * .pi * cos(phase))))
+                sample += 1
+            }
+            let phase = Float(frame)*Float.pi/60
+            let q = simd_quatf(angle:0.04*sin(phase),axis:[0,1,0])
+            let eye = V(0.025*(1-cos(phase)),0,0)
+            var depth = fixture(eye,q)
+            depth.intrinsics = [92,92,64,48]
+            for i in depth.points.indices {
+                let x = (i%128)/8, y = (i/128)/8
+                if (3*x+5*y+frame/14)%7 < 2 { depth.points[i] = V(repeating:.nan) }
+                else { depth.points[i] *= 1 + 0.001*sin(Float(i*13+frame)) }
+            }
+            let measured = track.estimate(grid:depth,arPose:nil,timestamp:time,attitude:q,settings:nav,dark:true)
+            if measured.reliable {
+                accepted += 1
+                worst = max(worst,simd_distance(measured.pose[3],SIMD4(eye,1)))
+            }
+        }
+        print("IMU 100 Hz / depth 60 Hz / no AR / accepted / worst m",accepted,worst)
+        precondition(track.calibrated && accepted >= 100 && worst < 0.01)
+    }
+
     static func main() {
+        darkMotion()
+        reverseDepth()
         darkFusion()
         driftRegression()
         let t = Tracker()

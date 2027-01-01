@@ -155,6 +155,27 @@ private struct Keyframe {
         }
     }
 
+    // If an old reference has large holes, projecting the new view into it
+    // penalizes newly visible surfaces. Reverse the correspondence direction.
+    // For a predicted camera P, the fitted old pose B = P * inv(C) * pose.
+    // Recover C, then verify the measured ranges in several image sectors.
+    func reverse(_ current:DepthGrid, rotation:Q, guess:V3, maxStep:Float,
+                 minimum:Float, strict:Bool) -> (V3,Float,Q)? {
+        guard current.intrinsics != nil, grid.intrinsics != nil else { return nil }
+        let predicted = rigid(rotation,guess)
+        let now = Keyframe(grid:current,pose:predicted,time:time)
+        guard let old = now.match(grid,rotation:Q(pose),guess:translation(pose),maxStep:maxStep,sparse:true),
+              old.1 >= max(0.60,minimum) else { return nil }
+        let measured = pose * rigid(old.2,old.0).inverse * predicted
+        let location = translation(measured), heading = Q(measured)
+        guard simd_distance(location,guess) <= maxStep,
+              simd_angleBetween(heading,rotation) < 0.025 else { return nil }
+        let offset = measured.inverse * pose
+        guard DepthLandmarks.overlap(reference:current,current:grid,rotation:Q(offset),
+                                     offset:translation(offset),strict:strict) else { return nil }
+        return (location,old.1,heading)
+    }
+
     // Recover grid projection from the actual back-projected depth rays, so
     // downsampling and intrinsics changes don't need a camera-specific model.
     private func projection() -> SIMD4<Float>? {
@@ -321,7 +342,10 @@ final class Tracker {
     var calibrated:Bool { inertia.calibrated }
     var stationary:Bool { inertia.stationary }
     var displacement:Float { simd_length(inertia.delta) }
-    func calibrate() { inertia = Inertial(); supportedStreak = 0; secondary = nil }
+    func calibrate() {
+        inertia = Inertial(); supportedStreak = 0; secondary = nil
+        velocityReference = nil; lastReverse = -.infinity
+    }
     func ingest(_ sample:MotionReading) { inertia.ingest(sample) }
     #if os(iOS)
     private let imu = Attitudes()
@@ -351,6 +375,9 @@ final class Tracker {
     private(set) var residualMM: Float?
     private(set) var adjusted = false
     private(set) var dimStatus = ""
+    private(set) var reversed = false
+    private var velocityReference: (time:Double, location:V3)?
+    private var lastReverse = -Double.infinity
     var canResumeAR: Bool { observedAR != nil && worldFromAR != nil }
     private var secondary: Keyframe?
     private var established = false
@@ -425,6 +452,7 @@ final class Tracker {
     // Only a verified map registration may install a new geometric keyframe.
     func relock(grid:DepthGrid, pose recovered:simd_float4x4, timestamp:Double, attitude:simd_quatf) {
         dimBasis = nil; lastDimCorrection = -.infinity
+        velocityReference = nil; lastReverse = -.infinity
         established = true
         observedAR = nil; secondary = nil
         depthSinceAR = true
@@ -459,11 +487,12 @@ final class Tracker {
                   acceleration:SIMD3<Float>? = nil,visualDelta:SIMD3<Float>? = nil,dark:Bool = false) -> TrackingResult {
         let guardActive = dark && settings.darkChecks && settings.policy != .visual
         if dim != guardActive || previousPolicy != settings.policy {
+            velocityReference = nil; lastReverse = -.infinity
             dimBasis = guardActive && previousPolicy == settings.policy && !depthSinceAR ? worldFromIMU : nil
             lastDimCorrection = -.infinity
         }
         dim = guardActive
-        residualMM = nil; adjusted = false; dimStatus = ""
+        residualMM = nil; adjusted = false; dimStatus = ""; reversed = false
         // A single depth fit can set lastGood before strict verification
         // ever publishes a pose. An uncommitted cold-start frame must not
         // strand a healthy AR session behind a failed depth registration.
@@ -519,7 +548,24 @@ final class Tracker {
             } else { velocity = .zero }
             // Do not feed a correction of the coordinate frame back into the
             // accelerometer as if it were a sudden movement of the phone.
-            let referenceVelocity = adjusted ? nil : worldFromIMU.map { $0.inverse.act(velocity) }
+            var referenceVelocity = adjusted ? nil : worldFromIMU.map { $0.inverse.act(velocity) }
+            if dim {
+                // Frame-to-frame depth jitter of just 1 cm at 60 Hz can
+                // inject 0.6 m/s into dead reckoning. Only feed back a
+                // velocity measured over a longer uninterrupted baseline.
+                referenceVelocity = nil
+                let location = translation(result.pose)
+                if adjusted || dt > 0.08 || velocityReference == nil {
+                    velocityReference = (timestamp,location)
+                } else if let start = velocityReference, timestamp-start.time >= 0.10 {
+                    let elapsed = Float(timestamp-start.time)
+                    let measured = (location-start.location)/elapsed
+                    if elapsed < 0.20 && simd_length(measured) < 2.5 {
+                        referenceVelocity = worldFromIMU.map { $0.inverse.act(measured) }
+                    }
+                    velocityReference = (timestamp,location)
+                }
+            }
             inertia.anchor(time:timestamp,measuredVelocity:referenceVelocity)
             goodStreak = min(goodStreak+1,4)
             if settings.strict && goodStreak<3 {
@@ -528,6 +574,7 @@ final class Tracker {
                 result.label = "连续核验中"
             }
         } else {
+            velocityReference = nil
             goodStreak = 0
             supportedStreak = result.supported ? min(4,supportedStreak+1) : 0
             // A previously flat view can acquire useful structure during a
@@ -611,8 +658,15 @@ final class Tracker {
                 // independent of the latest AR pose.
                 let orientation = base * attitude
                 let seed = translation(candidate)
-                let fit = key.match(grid,rotation:orientation,guess:seed,maxStep:0.11,sparse:true)
-                if let fit, fit.1 >= max(settings.strict ? 0.56 : 0.49,settings.minimumScore) {
+                let threshold = max(settings.strict ? 0.56 : 0.49,settings.minimumScore)
+                var fit = key.match(grid,rotation:orientation,guess:seed,maxStep:0.11,sparse:true)
+                if (fit?.1 ?? 0) < threshold, timestamp-lastReverse > 0.045 {
+                    lastReverse = timestamp
+                    fit = key.reverse(grid,rotation:orientation,guess:seed,maxStep:0.055,
+                                      minimum:threshold,strict:settings.strict)
+                    reversed = fit != nil
+                }
+                if let fit, fit.1 >= threshold {
                     let difference = fit.0-seed
                     let error = simd_length(difference)
                     let angle = simd_angleBetween(fit.2,Q(candidate))
@@ -678,9 +732,9 @@ final class Tracker {
             pose = candidate
             lastGood = timestamp
             if grid.points.count >= 50 {
-                let renew = !dim || dimBasis == nil || key == nil ||
-                    key.map { simd_distance($0.pose[3],pose[3]) > 0.13 ||
-                        simd_angleBetween(Q($0.pose),Q(pose)) > 0.21 ||
+                let renew = !dim || dimBasis == nil || key == nil || (reversed && !adjusted) ||
+                    key.map { simd_distance($0.pose[3],pose[3]) > (quality < 0.64 ? 0.055 : 0.13) ||
+                        simd_angleBetween(Q($0.pose),Q(pose)) > (quality < 0.64 ? 0.10 : 0.21) ||
                         ($0.time+1.6 < timestamp && lastDimCorrection+0.3 < timestamp) } == true
                 if renew {
                     key = Keyframe(grid: grid, pose: pose, time: timestamp)
@@ -726,6 +780,16 @@ final class Tracker {
         let relative = basis.inverse*rotation
         let origin = translation(key.pose)
         let relativeGuess = basis.inverse.act(previous+guess-origin)
+        if dim && (result?.1 ?? 0) < minimum && timestamp-lastReverse > 0.045 {
+            lastReverse = timestamp
+            if let back = key.reverse(grid,rotation:rotation,guess:previous+guess,
+                                      maxStep:min(0.07,step),minimum:minimum,strict:settings.strict),
+               result.map({ simd_distance($0.0,back.0) < 0.024 }) ?? true {
+                reversed = true
+                result = back
+                featureSource = "反向深度匹配"
+            }
+        }
         if (result?.1 ?? 0) < minimum, let secondary, let drift, timestamp-secondary.time <= 0.15,
            let recent = secondary.match(grid,rotation:rotation,guess:previous+drift,maxStep:0.026,sparse:dim),
            recent.1 >= max(0.59,minimum), simd_angleBetween(recent.2,rotation) < 0.015,
@@ -782,6 +846,12 @@ final class Tracker {
             let offset = basis.inverse.act(previous+drift-origin)
             let supported = DepthLandmarks.overlap(reference:key.grid,current:grid,
                 rotation:relative,offset:offset,strict:settings.strict)
+            if dim && !supported && (dt > 0.18 || simd_length(drift) > 0.04) {
+                // Keep searching around the prediction, but do not drag
+                // unverified historical surfaces through the live view.
+                dimStatus = "推算未获深度支持"
+                return TrackingResult(pose:predicted,reliable:false,quality:0.16,label:"仅姿态 · 暂停叠加")
+            }
             return TrackingResult(pose:rigid(rotation,previous+drift),reliable:false,
                 quality:supported ? 0.48 : 0.18,label:supported ? "惯性推算 · 深度辅助" : "惯性推算 · 仅预览",
                 estimated:true,supported:supported)
@@ -793,20 +863,32 @@ final class Tracker {
         guard confidence >= minimum, simd_distance(previous,location) <= step else {
             return TrackingResult(pose:predicted,reliable:false,quality:confidence,label:"匹配弱 · 暂停写图")
         }
+        if dim, let drift, dt > 0, dt < 0.18 {
+            // The depth registration can lock onto an adjacent surface.
+            // Reject a sudden shift contradicted by a calibrated motion prior.
+            let innovation = simd_distance(previous+drift,location)
+            if innovation > 0.022 + 0.22*dt || simd_angleBetween(rotation,orientation) > 0.029 {
+                dimStatus = "运动与深度冲突"
+                return TrackingResult(pose:predicted,reliable:false,quality:0.18,label:"位移冲突 · 暂停写图")
+            }
+        }
         pose = rigid(orientation, location)
         self.worldFromIMU = simd_normalize(orientation * attitude.inverse)
         dimBasis = nil
         depthSinceAR = true
         lastGood = timestamp
-        if secondary != nil || simd_distance(translation(key.pose), location) > 0.09 ||
-            simd_angleBetween(Q(key.pose), orientation) > 0.19 || confidence < 0.46 {
+        // Renew while both views still have useful overlap. A sparse
+        // reference can disappear before a full 9 cm baseline is reached.
+        let fading = dim && confidence < 0.64
+        if reversed || secondary != nil || simd_distance(translation(key.pose), location) > (fading ? 0.045 : 0.09) ||
+            simd_angleBetween(Q(key.pose), orientation) > (fading ? 0.09 : 0.19) || confidence < 0.46 {
             if settings.localHistory && timestamp - (history.last?.time ?? -.infinity) > 0.5 {
                 history.append(key)
                 if history.count > 10 { history.removeFirst() }
             }
             self.key = Keyframe(grid: grid, pose: pose, time: timestamp)
         }
-        if dim && timestamp-key.time < 0.55 && confidence >= 0.56 {
+        if dim && self.key?.time != timestamp && timestamp-key.time < 0.55 && confidence >= 0.56 {
             self.key?.collect(grid,at:pose,time:timestamp)
         }
         if let arPose {

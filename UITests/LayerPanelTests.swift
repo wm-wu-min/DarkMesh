@@ -86,6 +86,19 @@ final class LayerPanelTests: XCTestCase {
         XCTAssertTrue(app.sliders["最长推算时间"].waitForExistence(timeout:3))
         XCTAssertTrue(app.switches["深度特征点匹配"].firstMatch.waitForExistence(timeout:3))
         XCTAssertTrue(app.switches["相机纹理与深度联合匹配"].firstMatch.waitForExistence(timeout:3))
+        let guardSwitch = app.switches["极暗位姿核验"].firstMatch
+        for _ in 0..<2 where !guardSwitch.isHittable { form.swipeUp(velocity:.slow) }
+        XCTAssertTrue(guardSwitch.isHittable)
+        let initial = guardSwitch.value as? String
+        // SwiftUI exposes both the row and the trailing UISwitch as a switch.
+        // Tap the control, then wait for the bound value to propagate.
+        let knob = guardSwitch.coordinate(withNormalizedOffset:CGVector(dx:0.91,dy:0.5))
+        knob.tap()
+        let changed = XCTNSPredicateExpectation(predicate:NSPredicate(format:"value != %@",initial ?? ""),object:guardSwitch)
+        wait(for:[changed],timeout:3)
+        knob.tap()
+        let restored = XCTNSPredicateExpectation(predicate:NSPredicate(format:"value == %@",initial ?? ""),object:guardSwitch)
+        wait(for:[restored],timeout:3)
         for _ in 0..<3 where !app.buttons["仅 ARKit"].isHittable { form.swipeDown(velocity:.slow) }
         app.buttons["仅 ARKit"].tap()
         XCTAssertTrue(app.switches["磁场辅助航向"].firstMatch.waitForNonExistence(timeout:5))

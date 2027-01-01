@@ -4,6 +4,13 @@ import Foundation
     static func main() throws {
         let cases = try JSONDecoder().decode([ExposureProfile].self,from:JSONEncoder().encode(ExposureProfile.allCases))
         precondition(cases == [.system,.lowLight,.manual])
+        var gate = DimGate()
+        precondition(!gate.observe(product:16.6*696,insufficient:false,time:0))
+        precondition(gate.observe(product:16.6*5191,insufficient:false,time:0.2))
+        precondition(gate.observe(product:0,insufficient:false,time:0.8))
+        precondition(!gate.observe(product:0,insufficient:false,time:1))
+        precondition(gate.observe(product:.nan,insufficient:true,time:1.1))
+        precondition(!gate.observe(product:.infinity,insufficient:false,time:2))
         var meter = ExposureMeter()
         func observe(_ ms:Float,_ iso:Float,_ ev:Float = 0) -> Bool {
             meter.observe(milliseconds:ms,iso:iso,offset:ev)

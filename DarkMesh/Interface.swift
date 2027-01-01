@@ -344,7 +344,8 @@ struct Interface: View {
                 Text(String(format:"前置 TrueDepth · ≤ %.0f cm",o.nearLimit*100)).foregroundStyle(phosphor)
             } else if has(.sensor) { Text(s.sensor) }
             if o.navigation.showDiagnostics && !s.singleFrame {
-                Text(s.trackingDetail)
+                Text("\(o.navigation.policy.rawValue) · \(s.trackingDetail)")
+                if !s.depthCheck.isEmpty { Text(s.depthCheck) }
                 if o.navigation.acceleration && o.navigation.policy != .visual { Text(s.inertialStatus) }
                 Text(s.exposureStatus)
                 if o.navigation.matchMap { Text(s.matchStatus) }

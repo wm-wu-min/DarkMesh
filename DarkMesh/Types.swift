@@ -75,6 +75,11 @@ enum TrackingPolicy: String, Codable, CaseIterable {
     case hybrid = "自动融合", geometry = "深度惯性", visual = "仅 ARKit"
 }
 struct NavigationSettings: Codable, Equatable {
+    private var dimGuard: Bool?
+    var darkChecks: Bool {
+        get { dimGuard ?? true }
+        set { dimGuard = newValue }
+    }
     private var predictionWindow: Float?
     private var usePatches: Bool?
     var horizon:Float {
@@ -211,6 +216,7 @@ struct Options: Codable, Equatable {
     }
 }
 struct Stats {
+    var depthCheck = ""
     var resumeAR = false
     var inertialCapture = false
     var depthHz = 0, depthSize = "", inertialStatus = "等待运动数据"

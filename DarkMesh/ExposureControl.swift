@@ -3,6 +3,18 @@ import Foundation
 import AVFoundation
 #endif
 
+// Use measured exposure in every mode, including automatic metering.
+// Hold across transient ARKit state changes without changing camera controls.
+struct DimGate {
+    private var holdUntil = -Double.infinity
+    mutating func observe(product:Float, insufficient:Bool, time:Double) -> Bool {
+        if insufficient || (product.isFinite && product >= 30_000) {
+            holdUntil = time + 0.7
+        }
+        return time < holdUntil
+    }
+}
+
 enum ExposureProfile: String, Codable, CaseIterable {
     case system = "系统自动", lowLight = "极暗自适应", manual = "手动曝光"
 }
@@ -49,10 +61,12 @@ final class ExposureControl {
     private var lockedExposure = false
     private var last = -Double.infinity
     private var status = "等待相机"
+    private(set) var exposureProduct: Float = 0
 
     func reset() {
         if let camera { _ = release(camera) }
         self.camera = nil
+        exposureProduct = 0
         mode = .system
         meter = ExposureMeter()
         last = -.infinity
@@ -89,11 +103,12 @@ final class ExposureControl {
             meter = ExposureMeter()
             last = -.infinity
         }
-        guard let device, device.isConnected else { return "相机未开放曝光控制" }
+        guard let device, device.isConnected else { exposureProduct = 0; return "相机未开放曝光控制" }
         if timestamp >= last && timestamp-last < (profile == .manual ? 0.15 : 0.35) { return status }
         last = timestamp
         let actualMS = Float(device.exposureDuration.seconds*1000)
         let actualISO = device.iso
+        exposureProduct = actualMS > 0 && actualISO > 0 ? actualMS*actualISO : 0
         let reading = actualMS.isFinite && actualISO.isFinite && actualMS > 0 && actualISO > 0
             ? String(format:"%.1f ms · ISO %.0f",actualMS,actualISO) : "等待测光"
         let state: String

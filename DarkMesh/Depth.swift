@@ -37,7 +37,7 @@ struct Lens {
         aspect = w/h
     }
 
-    func grid(_ depth: CVPixelBuffer, confidence: CVPixelBuffer?, step: Int, limit: Float, confidenceFloor: Int = 1, edgeScale: Float = 1, stepSupport: Bool = false) -> (DepthGrid, SIMD3<Float>?) {
+    func grid(_ depth: CVPixelBuffer, confidence: CVPixelBuffer?, step: Int, limit: Float, confidenceFloor: Int = 1, edgeScale: Float = 1, stepSupport: Bool = false, raysOnly: Bool = false) -> (DepthGrid, SIMD3<Float>?) {
         let w = CVPixelBufferGetWidth(depth), h = CVPixelBufferGetHeight(depth)
         let empty = DepthGrid(width:0,height:0,points:[],triangles:[])
         guard w >= 3, h >= 3, step > 0, step <= min(w,h), fx > 0, fy > 0,
@@ -58,7 +58,7 @@ struct Lens {
         let nx = w / step, ny = h / step
         var p = [SIMD3<Float>](repeating: .init(repeating: .nan), count: nx*ny)
         var indices: [UInt32] = []
-        indices.reserveCapacity(nx*ny*6)
+        if !raysOnly { indices.reserveCapacity(nx*ny*6) }
         @inline(__always) func read(_ x: Int, _ y: Int) -> Float {
             var x = x, y = y
             if let correction {
@@ -82,6 +82,11 @@ struct Lens {
                     p[j*nx+i] = [u*d, v*d, -d]
                 }
             }
+        }
+        let offset = Float(step/2) + 0.5
+        let k = SIMD4(fx*Float(w), fy*Float(h), cx*Float(w)-offset, cy*Float(h)-offset) / Float(step)
+        if raysOnly {
+            return (DepthGrid(width:nx,height:ny,points:p,triangles:[],intrinsics:k),nil)
         }
         // Reject discontinuities, including the diagonal. Do not bridge invalid returns.
         let factor = min(0.09, 2.6 * Float(step) / (fx*Float(w)))
@@ -155,8 +160,6 @@ struct Lens {
             let d = window.sorted()[window.count/2]
             hit = SIMD3((0.5-cx)/fx, (cy-0.5)/fy, -1)*d
         }
-        let offset = Float(step/2) + 0.5
-        let k = SIMD4(fx*Float(w), fy*Float(h), cx*Float(w)-offset, cy*Float(h)-offset) / Float(step)
         return (DepthGrid(width: nx,height: ny,points: p,triangles: indices,intrinsics: k), hit)
     }
 }

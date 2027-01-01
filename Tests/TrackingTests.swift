@@ -118,7 +118,94 @@ enum TrackingTests {
         }
     }
 
+    static func darkFusion() {
+        // ARKit continues reporting normal, but its slow drift never reaches
+        // the per-frame jump gate. Camera moves 5 cm out and back in 2 s.
+        var nav = NavigationSettings()
+        nav.strict = true
+        for sparse in [false,true] {
+            let t = Tracker()
+            var worst:Float = 0, accepted = 0, final:Float = 0
+            for i in 0...120 {
+                let phase = Float(i)*Float.pi/60
+                let x = 0.025*(1-cos(phase))
+                let angle = 0.045*sin(phase)
+                let attitude = simd_quatf(angle:angle,axis:V(0,1,0))
+                let eye = V(x,0,0)
+                var grid = fixture(eye,attitude)
+                grid.intrinsics = [92,92,64,48]
+                if sparse {
+                    var state = UInt32(i+1)
+                    for j in grid.points.indices {
+                        state = state &* 1664525 &+ 1013904223
+                        if state >> 24 < 176 { grid.points[j] = V(repeating:.nan) }
+                        else { grid.points[j] *= 1 + Float(Int(state&1023)-512)*0.000004 }
+                    }
+                }
+                var ar = simd_float4x4(attitude)
+                ar[3] = SIMD4(eye+V(Float(i)*0.0009,0,0),1)
+                let r = t.estimate(grid:grid,arPose:ar,timestamp:Double(i)/60,attitude:attitude,settings:nav,dark:true)
+                if r.reliable {
+                    accepted += 1
+                    final = simd_distance(r.pose[3],SIMD4(eye,1))
+                    worst = max(worst,final)
+                }
+            }
+            print("Slow drift, sparse / accepted / max m / end m",sparse,accepted,worst,final)
+            precondition(accepted >= 105 && worst < 0.008 && final < 0.006)
+        }
+
+        var room = fixture()
+        room.intrinsics = [92,92,64,48]
+        var empty = room
+        empty.points = Array(repeating:V(repeating:.nan),count:room.points.count)
+        let ar = matrix_identity_float4x4
+        let live = Tracker()
+        var time = 0.0
+        @discardableResult func observe(_ grid:DepthGrid, _ pose:simd_float4x4?) -> TrackingResult {
+            time += 1/60.0
+            return live.estimate(grid:grid,arPose:pose,timestamp:time,attitude:identity,settings:nav,dark:true)
+        }
+        for _ in 0..<40 { precondition(!observe(empty,ar).reliable) }
+        for _ in 0..<4 { observe(room,ar) }
+        precondition(observe(room,ar).reliable)
+        // A moving object / unrelated depth cannot displace the current map.
+        let other = fixture([0.32,0,0.28])
+        let conflict = observe(other,ar)
+        precondition(!conflict.reliable && !conflict.supported)
+        precondition(!observe(empty,ar).reliable)
+        for _ in 0..<4 { observe(room,nil) }
+        let recovered = observe(room,nil)
+        precondition(recovered.reliable && !recovered.usedAR)
+        var offset = ar
+        offset[3].x = 0.032
+        let restored = observe(room,offset)
+        precondition(restored.reliable && restored.usedAR && abs(restored.pose[3].x) < 0.005)
+        for i in 0..<30 {
+            var noisy = offset
+            noisy[3].x += Float(i)*0.001
+            precondition(abs(observe(room,noisy).pose[3].x) < 0.006)
+        }
+        // A healthy visual-only policy and the opt-out must retain AR motion.
+        for mode in 0..<3 {
+            var options = NavigationSettings()
+            options.darkChecks = mode != 0
+            if mode == 1 { options.policy = .visual }
+            let tracker = Tracker()
+            for i in 0...30 {
+                var measured = ar
+                measured[3].x = Float(i)*0.001
+                let value = tracker.estimate(grid:room,arPose:measured,timestamp:Double(i)/60,
+                    attitude:identity,settings:options,dark:mode != 2)
+                precondition(value.reliable && value.usedAR && abs(value.pose[3].x-measured[3].x) < 0.0001)
+                precondition(!tracker.adjusted && tracker.residualMM == nil)
+            }
+        }
+        print("Dim tracking dropout, conflicting geometry, AR recovery and opt-out passed")
+    }
+
     static func main() {
+        darkFusion()
         driftRegression()
         let t = Tracker()
         var time: Double = 0

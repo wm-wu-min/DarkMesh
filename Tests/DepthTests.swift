@@ -62,6 +62,12 @@ enum DepthTests {
         let (filtered, missing) = lens.grid(plane, confidence: quality, step: 1, limit: 4)
         precondition(missing == nil && filtered.points[12].z.isNaN)
         checkTriangles(filtered, 28)
+        let (rays, crosshair) = lens.grid(plane,confidence:quality,step:1,limit:4,raysOnly:true)
+        precondition(rays.triangles.isEmpty && crosshair == nil && rays.intrinsics == filtered.intrinsics)
+        precondition(rays.points.count == filtered.points.count)
+        for (a,b) in zip(rays.points,filtered.points) {
+            precondition(a == b || (a.z.isNaN && b.z.isNaN))
+        }
 
         // Large foreground/background jump. No face may cross it.
         let edge = depth { x, _ in x < 2 ? 1 : 3 }

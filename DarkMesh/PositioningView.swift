@@ -73,6 +73,11 @@ struct PositioningView: View {
                 Toggle("邻近关键帧匹配",isOn:$model.options.navigation.localHistory)
                 if !model.options.front {
                     Toggle("相机纹理与深度联合匹配",isOn:$model.options.navigation.useLuma)
+                    Toggle("极暗位姿核验",isOn:$model.options.navigation.darkChecks)
+                    if nav.darkChecks {
+                        Text(stats.depthCheck.isEmpty ? "等待高曝光或视觉特征不足" : stats.depthCheck)
+                            .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                 }
                 Text(stats.motionStatus).font(.footnote)
                 Toggle("历史点云匹配",isOn:$model.options.navigation.matchMap)
@@ -86,7 +91,7 @@ struct PositioningView: View {
             }
             Toggle("严格核验后写图",isOn:$model.options.navigation.strict)
         } header: { Text("定位与建图") } footer: {
-            Text("自动融合优先使用正常的 ARKit 位姿，恢复时核对深度。相机纹理和深度特征须通过多区域核验。全黑时纹理可能不可用。磁场受干扰时可关闭磁校正。严格模式要求连续三帧通过，深度门槛至少 56%。")
+            Text("启用极暗核验后，后置使用更密的深度采样。自动融合会在高曝光或视觉特征不足时，结合深度和姿态核对视觉位移，冲突时暂停写图。数字为有效点数 / 采样数。相机纹理和深度特征须通过多区域核验。全黑时纹理可能不可用。磁场受干扰时可关闭磁校正。严格模式要求连续三帧通过，深度门槛至少 56%。")
         }
     }
 

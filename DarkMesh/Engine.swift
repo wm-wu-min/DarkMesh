@@ -19,6 +19,11 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     private let outdoor = OutdoorAid()
     private var gpsOffset = SIMD3<Float>.zero
     private var visualState = "视觉初始化"
+    private var dimGate = DimGate()
+    private var insufficientFeatures = false
+    private var trackingSamples = 0, trackingValid = 0, dimFrames = 0
+    private var fitFrames = 0, corrections = 0, held = 0
+    private var peakDifference:Float = 0
     private var mapCheck = MapRelock()
     private var mapJob: UUID?
     private var lastMatch = -Double.infinity
@@ -184,8 +189,9 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 stats.warning = usingDirect ? "未收到直连深度 · 重试" : "未收到深度 · 重试或在设置中直连 LiDAR"
             }
             if now-logTime > 4 {
-                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                print("DarkMesh mode=\(o.mode.rawValue) style=\(o.style.rawValue) sensor=\(stats.sensor) frames=\(sensorCount) depth=\(stats.depthSize) hz=\(stats.depthHz) inertial=\(stats.inertialStatus) renderedFPS=\(fps) tracking=\(stats.tracking) policy=\(o.navigation.policy.rawValue) source=\(visualState) score=\(Int(stats.quality*100)) threshold=\(Int(o.navigation.minimumScore*100)) strict=\(o.navigation.strict) budget=\(budget) rolling=\(o.dynamicCapacity) headroomMB=\(stats.availableMB) evicted=\(stats.recycledPoints) exposure=\(stats.exposureStatus) match=\(stats.matchStatus) spacing=\(fusion.voxel) permanent=\(o.permanent) vertices=\(scene.memory.samples.count) live=\(scene.live.samples.count) valid=\(stats.count) faces=\(scene.memory.indices.count/3) pathSamples=\(scene.path.count) check=\(stats.depthCheck) rays=\(trackingValid)/\(trackingSamples) dim=\(dimFrames) fit=\(fitFrames) corrected=\(corrections) held=\(held) peakMM=\(Int(peakDifference.rounded())) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
                 logTime = now; sensorCount = 0
+                dimFrames = 0; fitFrames = 0; corrections = 0; held = 0; peakDifference = 0
             }
             publish()
         }
@@ -219,6 +225,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
     func stop(keepingMotion: Bool = false) {
         let lostLocalReference = (usingDirect || tracker.canRelock) && tracker.worldFromAR == nil
         running = false
+        dimGate = DimGate(); insufficientFeatures = false
+        stats.depthCheck = ""; trackingSamples = 0; trackingValid = 0
         exposure.reset(); arCamera = nil
         outdoor.setEnabled(false)
         session.pause()
@@ -336,12 +344,13 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         guard running, !usingDirect, session === self.session else { return }
         let camera = frame.camera
         var pose: simd_float4x4?
+        insufficientFeatures = false
         switch camera.trackingState {
         case .normal: pose = camera.transform; visualState = "ARKit 视觉惯性正常"
         case .notAvailable: visualState = "ARKit 暂不可用"
         case .limited(let reason):
             switch reason {
-            case .insufficientFeatures: visualState = "视觉特征不足"
+            case .insufficientFeatures: visualState = "视觉特征不足"; insufficientFeatures = true
             case .excessiveMotion: visualState = "移动过快"
             case .initializing: visualState = "视觉初始化"
             case .relocalizing: visualState = "视觉重定位中"
@@ -417,8 +426,28 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
         if usingDirect && nav.policy == .visual { nav.policy = .hybrid }
         stats.exposureStatus = exposure.update(device:usingDirect ? direct?.camera : arCamera,
             profile:nav.exposure,milliseconds:nav.milliseconds,iso:nav.iso,ar:!usingDirect,timestamp:now)
-        let result = tracker.update(grid:grid,arPose:arPose,timestamp:timestamp,front:o.front,
-                                    image:!hot ? image : nil,settings:nav)
+        let dim = !o.front && nav.darkChecks && nav.policy != .visual &&
+            dimGate.observe(product:exposure.exposureProduct,
+                            insufficient:!usingDirect && insufficientFeatures,time:now)
+        // Rendering may be reduced to one depth ray in nine. Keep the
+        // measured rays for tracking without building a second mesh.
+        let native = dim && step > 1 && width <= 384 && ProcessInfo.processInfo.thermalState != .critical
+        let trackingGrid = native ? lens.grid(depth,confidence:confidence,step:1,
+            limit:max(o.visibleLimit,o.captureLimit),confidenceFloor:tuning.confidence,raysOnly:true).0 : grid
+        trackingSamples = trackingGrid.points.count
+        trackingValid = native ? trackingGrid.points.reduce(0) { $0 + ($1.z.isFinite ? 1 : 0) } : validCount
+        let result = tracker.update(grid:trackingGrid,arPose:arPose,timestamp:timestamp,front:o.front,
+                                    image:!hot ? image : nil,settings:nav,dark:dim)
+        if dim {
+            dimFrames += 1
+            if tracker.adjusted { corrections += 1 }
+            if !result.reliable && !result.supported { held += 1 }
+            if let mm = tracker.residualMM {
+                fitFrames += 1; peakDifference = max(peakDifference,mm)
+            }
+            let state = tracker.dimStatus.isEmpty ? "极暗深度匹配" : tracker.dimStatus
+            stats.depthCheck = "\(state) · \(trackingValid)/\(trackingSamples)"
+        } else { stats.depthCheck = "" }
         let cameraInfo = usingDirect ? (o.front ? "前置深度" : "后置直连") :
             (nav.policy == .geometry ? "已忽略视觉位姿" : visualState)
         scene.inertialPreview = result.estimated && !readOnly && !stats.singleFrame
@@ -461,8 +490,8 @@ final class Engine: NSObject, ObservableObject, ARSessionDelegate {
                 // AR camera. Also cancel any pending depth-only correction.
                 if mapJob != nil || lastMatch.isFinite { cancelRelock() }
                 stats.matchStatus = "视觉追踪正常 · 历史匹配待命"
-            } else if !result.verifying && validCount >= 96 {
-                checkMap(grid,sourceTime:timestamp,now:now,hot:hot)
+            } else if !result.verifying && trackingValid >= 96 {
+                checkMap(trackingGrid,sourceTime:timestamp,now:now,hot:hot)
             }
         }
         if stats.autoAligning && readOnly && localReliable && validCount >= 80 {
